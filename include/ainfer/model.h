@@ -1,0 +1,43 @@
+#pragma once
+#include "ainfer/gguf.h"
+#include "ainfer/kernels.h"
+#include <filesystem>
+#include <fstream>
+namespace ainfer {
+struct ModelConfig {
+    size_t hidden, layers, loops, heads, kv_heads, head_dim, rope_dim, intermediate, vocab;
+    size_t trained_context;
+    float eps;
+    double rope_base;
+    bool skip_loop_norm;
+};
+ModelConfig read_config(const Gguf& file);
+class Model {
+public:
+    Model(const Gguf& file, size_t context, size_t threads, const std::filesystem::path& trace = {});
+    const ModelConfig& config() const { return cfg_; }
+    size_t position() const { return position_; }
+    size_t context() const { return context_; }
+    size_t kv_bytes() const;
+    void reset();
+    // Every token updates all logical-layer caches. Only the last prompt token needs logits.
+    const std::vector<float>& forward(int token, bool compute_logits = true);
+private:
+    struct Layer {
+        const Tensor *q, *k, *v, *o, *gate, *up, *down;
+        std::vector<float> attn_norm, ffn_norm;
+    };
+    struct Cache { std::vector<float> keys, values; };
+    void trace(const char* name, int layer, std::span<const float> values);
+    const Gguf& file_;
+    ModelConfig cfg_;
+    size_t context_, position_ = 0;
+    ThreadPool pool_;
+    std::vector<Layer> layers_;
+    std::vector<Cache> caches_;
+    std::vector<float> output_norm_;
+    const Tensor *embedding_, *output_;
+    std::vector<float> x_, norm_, q_, k_, v_, attn_, projection_, gate_, up_, logits_;
+    std::ofstream trace_;
+};
+} // namespace ainfer

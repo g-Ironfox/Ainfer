@@ -1,0 +1,6 @@
+/build*/
+*.gguf
+*.log
+*.csv
+__pycache__/
+!tests/fixtures/tiny-nanbeige.gguf

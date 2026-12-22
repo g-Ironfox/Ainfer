@@ -1,0 +1,35 @@
+#pragma once
+#include "ainfer/gguf.h"
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <span>
+#include <thread>
+#include <vector>
+namespace ainfer {
+class ThreadPool {
+public:
+    explicit ThreadPool(size_t threads);
+    ~ThreadPool();
+    ThreadPool(const ThreadPool&) = delete;
+    ThreadPool& operator=(const ThreadPool&) = delete;
+    void parallel_for(size_t count, std::function<void(size_t, size_t)> fn);
+    size_t size() const { return workers_.size() + 1; }
+private:
+    void worker(size_t id);
+    std::vector<std::thread> workers_;
+    std::mutex mutex_;
+    std::condition_variable start_, done_;
+    std::function<void(size_t, size_t)> job_;
+    size_t count_ = 0, remaining_ = 0, epoch_ = 0;
+    bool stop_ = false;
+};
+void matvec(const Tensor& weight, std::span<const float> input, std::span<float> output, ThreadPool& pool);
+void rms_norm(std::span<const float> x, std::span<const float> weight, float eps, std::span<float> y);
+// GGUF Nanbeige Q/K rows have been permuted into adjacent-pair RoPE order.
+void rope(std::span<float> x, size_t heads, size_t head_dim, size_t rot_dim, size_t position, double base);
+void softmax(std::span<float> x);
+void attention(std::span<const float> q, std::span<const float> keys, std::span<const float> values,
+               size_t heads, size_t kv_heads, size_t head_dim, size_t tokens,
+               std::span<float> out, ThreadPool& pool);
+} // namespace ainfer
