@@ -43,6 +43,11 @@ private:
     std::vector<float> output_norm_;
     const Tensor *embedding_, *output_;
     std::vector<float> x_, norm_, q_, k_, v_, attn_, projection_, gate_, up_, logits_;
+    std::vector<int8_t> int8_quant_;
+    std::vector<float> int8_scales_;
+    const float* int8_cached_input_ = nullptr;
+    size_t int8_cached_size_ = 0;
+    bool int8_cache_valid_ = false;
     std::ofstream trace_;
     Profile* profile_ = nullptr;
     bool int8_matvec_ = false;

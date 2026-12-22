@@ -48,7 +48,7 @@ Nanbeige4.3-3B-Uncensored-Q4_K_M.gguf
 .\build\ainfer.exe --raw --prompt "1+1=" --max-tokens 4 --ctx 32 --threads 8 --int8-matvec
 ```
 
-这是速度实验选项，不默认开启。它会引入激活量化误差；当前实际模型首 token 的最大 logits 绝对误差约为 0.33，最终输出在短样本中与 FP32 路径一致。应以更长 prompt、不同任务和生成质量测试为准。详细口径见 [docs/int8-matvec.md](docs/int8-matvec.md)。
+这是速度实验选项，不默认开启。它会引入激活量化误差；当前实际模型首 token 的最大 logits 绝对误差约为 0.33，最终输出在短样本中与 FP32 路径一致；INT8 workspace 已在 Model 内复用，Q/K/V 和 gate/up 不重复量化同一输入。应以更长 prompt、不同任务和生成质量测试为准。详细口径见 [docs/int8-matvec.md](docs/int8-matvec.md)。
 
 ## 内存、时间和 I/O 诊断版
 

@@ -25,6 +25,8 @@ private:
     bool stop_ = false;
 };
 void matvec(const Tensor& weight, std::span<const float> input, std::span<float> output, ThreadPool& pool);
+void quantize_int8(std::span<const float> input, std::span<int8_t> quantized, std::span<float> scales);
+void matvec_int8_quantized(const Tensor& weight, std::span<const int8_t> quantized, std::span<const float> scales, std::span<float> output, ThreadPool& pool);
 void matvec_int8(const Tensor& weight, std::span<const float> input, std::span<float> output, ThreadPool& pool);
 void rms_norm(std::span<const float> x, std::span<const float> weight, float eps, std::span<float> y);
 // GGUF Nanbeige Q/K rows have been permuted into adjacent-pair RoPE order.

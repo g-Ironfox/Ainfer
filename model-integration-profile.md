@@ -14,7 +14,7 @@
 
 ## 进程采样
 
-进程历史峰值工作集：2228.426 MiB；采样最大私有提交量：50.148 MiB。
+进程历史峰值工作集：2228.453 MiB；采样最大私有提交量：50.145 MiB。
 
 ## 显式内存清单
 
@@ -32,27 +32,27 @@
 
 | 阶段 / 范围 / 算子 | 次数 | 总 ms | 平均 ms | 逻辑读取 MiB | 逻辑写入 MiB | OS 读取 MiB | 缺页数 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-|integration,operator,down_projection|88|1397.158|15.877|1887.703|1.031|0.000|0|
-|integration,operator,gate_projection|88|751.683|8.542|1560.281|3.609|0.000|0|
-|integration,operator,up_projection|88|728.735|8.281|1560.281|3.609|0.000|0|
-|integration,operator,vocabulary_projection|2|689.316|344.658|798.598|1.268|0.000|0|
-|integration,operator,q_projection|88|433.201|4.923|892.031|2.062|0.000|0|
-|integration,operator,o_projection|88|432.299|4.912|893.062|1.031|0.000|0|
-|integration,operator,v_projection|88|154.859|1.760|180.469|0.344|0.000|0|
-|integration,operator,k_projection|88|87.821|0.998|149.531|0.344|0.000|0|
-|integration,operator,attention|88|9.492|0.108|8.250|2.062|0.000|0|
-|integration,operator,swiglu|88|4.391|0.050|7.219|3.609|0.000|0|
-|integration,operator,q_rope|88|1.924|0.022|2.062|2.062|0.000|0|
-|integration,operator,ffn_norm|88|0.633|0.007|3.094|1.031|0.000|0|
-|integration,operator,attn_norm|88|0.626|0.007|3.094|1.031|0.000|0|
-|integration,operator,k_rope|88|0.270|0.003|0.344|0.344|0.000|0|
-|integration,operator,ffn_residual|88|0.243|0.003|2.062|1.031|0.000|0|
-|integration,operator,attention_residual|88|0.201|0.002|2.062|1.031|0.000|0|
-|integration,operator,kv_write|88|0.199|0.002|0.688|0.688|0.000|0|
-|integration,operator,final_norm|2|0.014|0.007|0.070|0.023|0.000|0|
-|integration,operator,loop_final_norm|2|0.011|0.006|0.070|0.023|0.000|0|
-|integration,operator,embedding|2|0.008|0.004|0.003|0.023|0.000|1|
-|integration,operator,loop_state_copy|2|0.001|0.000|0.023|0.023|0.000|0|
+|integration,operator,down_projection|88|1260.540|14.324|1887.703|1.031|0.000|0|
+|integration,operator,up_projection|88|658.908|7.488|1560.281|3.609|0.000|0|
+|integration,operator,gate_projection|88|641.393|7.289|1560.281|3.609|0.000|0|
+|integration,operator,vocabulary_projection|2|599.005|299.502|798.598|1.268|0.000|0|
+|integration,operator,o_projection|88|399.509|4.540|893.062|1.031|0.000|0|
+|integration,operator,q_projection|88|383.366|4.356|892.031|2.062|0.000|0|
+|integration,operator,v_projection|88|142.968|1.625|180.469|0.344|0.000|0|
+|integration,operator,k_projection|88|83.298|0.947|149.531|0.344|0.000|0|
+|integration,operator,attention|88|9.697|0.110|8.250|2.062|0.000|1|
+|integration,operator,swiglu|88|4.016|0.046|7.219|3.609|0.000|0|
+|integration,operator,q_rope|88|2.152|0.024|2.062|2.062|0.000|0|
+|integration,operator,attn_norm|88|0.594|0.007|3.094|1.031|0.000|0|
+|integration,operator,ffn_norm|88|0.575|0.007|3.094|1.031|0.000|0|
+|integration,operator,k_rope|88|0.329|0.004|0.344|0.344|0.000|0|
+|integration,operator,ffn_residual|88|0.260|0.003|2.062|1.031|0.000|0|
+|integration,operator,attention_residual|88|0.241|0.003|2.062|1.031|0.000|0|
+|integration,operator,kv_write|88|0.236|0.003|0.688|0.688|0.000|0|
+|integration,operator,loop_final_norm|2|0.022|0.011|0.070|0.023|0.000|0|
+|integration,operator,final_norm|2|0.012|0.006|0.070|0.023|0.000|0|
+|integration,operator,embedding|2|0.007|0.004|0.003|0.023|0.000|1|
+|integration,operator,loop_state_copy|2|0.001|0.001|0.023|0.023|0.000|0|
 
 ## 运行备注
 
