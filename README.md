@@ -1,6 +1,6 @@
 # Ainfer
 
-一个从 GGUF 文件直接读取权重、在 CPU 上执行 Nanbeige 4.3 3B 推理的 C++20 最小引擎。运行时不依赖 llama.cpp、ggml、Python 或第三方库；只使用 C++ 标准库和 Windows 文件映射 API。你的模型保留在项目根目录，已在 `.gitignore` 中排除。
+一个从 GGUF 文件直接读取权重、在 CPU 上执行 Nanbeige 4.3 3B 推理的 C++20 最小引擎。运行时不依赖 llama.cpp、ggml、Python 或第三方库；只使用 C++ 标准库和 Windows 系统 API。你的模型保留在项目根目录，已在 `.gitignore` 中排除。
 
 ## 当前支持
 
@@ -39,6 +39,30 @@ Nanbeige4.3-3B-Uncensored-Q4_K_M.gguf
 常用选项：`--raw` 跳过聊天模板；`--temperature 0` 使用 greedy；`--temperature 0.7 --seed 42` 使用可复现的温度采样；`--tokenize` 检查 token 和 decode round-trip；`--trace path.csv` 输出每个逻辑层的 RMS、最大绝对值和前四个元素。
 
 为了方便断点调试，先用 `--raw --prompt "1+1=" --ctx 32 --max-tokens 4`。聊天模板本身超过 32 个 token，聊天模式请使用至少 `--ctx 128`。这个实现会把量化权重保持在内存映射中，只把当前算子所需的一行解量化到临时缓冲区。KV Cache 是 FP32，Nanbeige 这个模型在 context 512 时约占 176 MiB；模型权重的内存占用由 Windows 文件映射按需分页决定。
+
+## 实验性 INT8 矩阵路径
+
+可以用 `--int8-matvec` 开启实验内核：GGUF 中的 Q4_K/Q6_K 文件格式保持不变，FP32 激活按 32 个元素动态量化为 INT8，使用 AVX-512 VNNI / AVX-VNNI / AVX2 回退路径做字节点积，再应用量化 scale 和 zero-point 修正。它不是把 Q6_K 有损转换成 INT4。
+
+```powershell
+.\build\ainfer.exe --raw --prompt "1+1=" --max-tokens 4 --ctx 32 --threads 8 --int8-matvec
+```
+
+这是速度实验选项，不默认开启。它会引入激活量化误差；当前实际模型首 token 的最大 logits 绝对误差约为 0.33，最终输出在短样本中与 FP32 路径一致。应以更长 prompt、不同任务和生成质量测试为准。详细口径见 [docs/int8-matvec.md](docs/int8-matvec.md)。
+
+## 内存、时间和 I/O 诊断版
+
+已提供独立目标 `ainfer_profile`，运行时默认开启统计。推荐先用短输入：
+
+```powershell
+.\build\ainfer_profile.exe --raw --prompt "1+1=" --max-tokens 4 --ctx 32 --threads 8 --profile build\my-profile
+```
+
+会生成 `my-profile.md`（口径、内存清单和耗时排行）、`my-profile.steps.csv`（每 token、每逻辑层、每算子明细）和 `my-profile.summary.csv`（按 prefill/decode 和算子汇总）。普通的 `ainfer.exe` 也支持 `--profile PREFIX`。`build/profile-sample.md` 是本机实际模型的一次示例。
+
+统计时间、工作集、私有提交量、进程峰值、缺页、进程 I/O 字节/次数，并估算算子的权重与激活读写载荷。进程 I/O 计数不能视为 SSD 读写；逻辑载荷不能视为实测 DRAM 带宽。内存差值也不代表算子全部临时分配。详细说明见 [docs/profiling.md](docs/profiling.md)。
+
+如需观察计算公式和实际值，还可使用 `ainfer_explain.exe --raw --prompt "1+1=" --max-tokens 1 --ctx 32 --explain build/calculations.txt --explain-position 5 --explain-values 8`。该模式展示所选位置各层的公式、输入/输出统计、量化块和部分点积、Attention head 0 等；不会转储整张矩阵。为了减少日志对性能观测的干扰，性能分析时单独运行 profile。
 
 ## 代码入口
 

@@ -1,5 +1,6 @@
 #include "ainfer/model.h"
 #include "ainfer/tokenizer.h"
+#include "ainfer/profile.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -28,8 +29,14 @@ int main(int argc,char** argv) {
         require(a!=b,"different positions should change logits");
         bool threw=false;try {m.forward(t.bos());}catch(const std::out_of_range&){threw=true;}
         require(threw,"context exhaustion must fail");
-        m.reset();equal(a,m.forward(t.bos()));equal(b,m.forward(262));
+        Profile profile("model-integration-profile");profile.phase("integration");m.set_profile(&profile);
+        m.reset();require(a==m.forward(t.bos()),"profiling changed real-model logits");
+        require(b==m.forward(262),"profiling changed real-model KV logits");profile.save();
         Model serial(f,2,1); equal(a,serial.forward(t.bos())); equal(b,serial.forward(262));
+        Model int8(f,2,4); int8.set_int8_matvec(true);
+        auto fast=int8.forward(t.bos());
+        float max_err=0, max_abs=0; for(size_t i=0;i<a.size();++i){if(!std::isfinite(fast[i]))throw std::runtime_error("int8 nonfinite logits"); max_err=std::max(max_err,std::abs(fast[i]-a[i])); max_abs=std::max(max_abs,std::abs(a[i]));}
+        require(max_err<1.0f,"experimental INT8 logits error too large"); std::cout<<"INT8 first-token max_abs_logit_error="<<max_err<<" baseline_max_abs="<<max_abs<<"\n";
         std::cout<<"Model integration passed: tokenizer, context limit, KV reset, 1/4-thread consistency\n";
         return 0;
     } catch(const std::exception& e) {std::cerr<<"FAILED: "<<e.what()<<'\n';return 1;}

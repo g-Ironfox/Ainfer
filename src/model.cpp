@@ -1,5 +1,7 @@
 #include "ainfer/model.h"
 #include "ainfer/quant.h"
+#include "ainfer/explain.h"
+#include "ainfer/profile.h"
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
@@ -66,40 +68,113 @@ void Model::trace(const char* name,int layer,std::span<const float> values) {
     for (size_t i=0;i<4;++i) trace_<<','<<(i<values.size()?values[i]:0);
     trace_<<'\n';
 }
+void Model::set_profile(Profile* profile) {
+    profile_=profile;
+    if(!profile_)return;
+    profile_->memory("model file mapping",file_.file_bytes(),"只读文件映射虚拟空间，实际驻留由 OS 管理");
+    uint64_t cache=0;for(auto&c:caches_)cache+=(c.keys.capacity()+c.values.capacity())*sizeof(float);
+    profile_->memory("KV cache",cache,"所有逻辑层的 FP32 K/V vector capacity；不含容器对象");
+    uint64_t activations=0;
+    for(auto* v:{&x_,&norm_,&q_,&k_,&v_,&attn_,&projection_,&gate_,&up_,&logits_})activations+=v->capacity()*sizeof(float);
+    profile_->memory("activation buffers",activations,"持久工作缓冲，包括词表 logits；不含临时 scores");
+    uint64_t norms=output_norm_.capacity()*sizeof(float);
+    for(auto&l:layers_)norms+=(l.attn_norm.capacity()+l.ffn_norm.capacity())*sizeof(float);
+    profile_->memory("copied norm weights",norms,"从映射复制到堆上的归一化权重");
+    profile_->note("每步 profile 包含 OS 查询开销；比较优化时保持相同采样设置，并另外用关闭 profile 的运行检查整体速度。");
+}
+// This is the actual production forward path. Explanation observes the same kernels.
 const std::vector<float>& Model::forward(int token,bool compute_logits) {
     if (token<0 || size_t(token)>=cfg_.vocab) throw std::out_of_range("input token");
     if (position_>=context_) throw std::out_of_range("context exhausted");
-    dequantize_row(*embedding_,size_t(token),x_.data()); trace("embedding",-1,x_);
+    if(explain_) explain_->begin(position_,token,compute_logits);
+    Explain* log=explain_ && explain_->active()?explain_:nullptr;
+    int current_layer=-1;
+    auto timed=[&](const std::string& name,const std::string& formula,std::span<const float> output,auto&& op,const Traffic& traffic=Traffic{}) {
+        auto start=log?Explain::Clock::now():Explain::Clock::time_point{};
+        if(profile_)profile_->measure(name,int64_t(position_),current_layer,traffic,op);
+        else op();
+        if(log)log->step(name,formula,output,start);
+    };
+    auto normalized=[&](const std::string& name,std::span<const float> weights) {
+        if(log)log->norm(x_,weights,cfg_.eps);
+        timed(name,"y[i] = x[i] * inverse_rms * norm_weight[i]; shape=["+std::to_string(x_.size())+"]",norm_,[&]{rms_norm(x_,weights,cfg_.eps,norm_);},Traffic{uint64_t(x_.size())*12,uint64_t(norm_.size())*4,0,0});
+    };
+    auto projected=[&](const std::string& name,const Tensor& weight,std::span<const float> input,std::span<float> output) {
+        if(log)log->matrix(weight,input);
+        timed(name,"y[row] = sum_j dequant(W[row,j]) * x[j]; input=["+std::to_string(input.size())+"] output=["+std::to_string(output.size())+"]",output,[&]{if(int8_matvec_)matvec_int8(weight,input,output,pool_);else matvec(weight,input,output,pool_);},Traffic{weight.bytes+uint64_t(input.size())*4,uint64_t(output.size())*4,weight.bytes,(weight.type==12 || weight.type==14)?uint64_t(std::min(pool_.size(),output.size()))*256*4:0});
+    };
+    if(log)log->stream()<<"  embedding tensor="<<embedding_->name<<" token_row="<<token<<" type="<<type_name(embedding_->type)
+                         <<" row_bytes="<<embedding_->row_bytes()<<"\n";
+    timed("embedding","x = dequant(token_embd.weight[token,:])",x_,[&]{dequantize_row(*embedding_,size_t(token),x_.data());},Traffic{embedding_->row_bytes(),uint64_t(x_.size())*4,embedding_->row_bytes(),0});
+    trace("embedding",-1,x_);
     size_t kv_width=cfg_.kv_heads*cfg_.head_dim;
     for (size_t loop=0;loop<cfg_.loops;++loop) {
         for (size_t i=0;i<cfg_.layers;++i) {
             const auto& l=layers_[i]; size_t logical=loop*cfg_.layers+i; auto& cache=caches_[logical];
-            rms_norm(x_,l.attn_norm,cfg_.eps,norm_);
-            matvec(*l.q,norm_,q_,pool_); matvec(*l.k,norm_,k_,pool_); matvec(*l.v,norm_,v_,pool_);
-            rope(q_,cfg_.heads,cfg_.head_dim,cfg_.rope_dim,position_,cfg_.rope_base);
-            rope(k_,cfg_.kv_heads,cfg_.head_dim,cfg_.rope_dim,position_,cfg_.rope_base);
-            std::copy(k_.begin(),k_.end(),cache.keys.begin()+position_*kv_width);
-            std::copy(v_.begin(),v_.end(),cache.values.begin()+position_*kv_width);
+            current_layer=int(logical);
+            if(log)log->layer(loop,i,logical);
+            normalized("attn_norm",l.attn_norm);
+            projected("q_projection",*l.q,norm_,q_);
+            projected("k_projection",*l.k,norm_,k_);
+            projected("v_projection",*l.v,norm_,v_);
+            if(log)log->rotation(q_,cfg_.rope_dim,position_,cfg_.rope_base);
+            timed("q_rope","Q adjacent-pair rotation; shape=["+std::to_string(cfg_.heads)+","+std::to_string(cfg_.head_dim)+"]",q_,[&]{rope(q_,cfg_.heads,cfg_.head_dim,cfg_.rope_dim,position_,cfg_.rope_base);},Traffic{uint64_t(cfg_.heads)*cfg_.rope_dim*4,uint64_t(cfg_.heads)*cfg_.rope_dim*4,0,0});
+            if(log)log->rotation(k_,cfg_.rope_dim,position_,cfg_.rope_base);
+            timed("k_rope","K adjacent-pair rotation; shape=["+std::to_string(cfg_.kv_heads)+","+std::to_string(cfg_.head_dim)+"]",k_,[&]{rope(k_,cfg_.kv_heads,cfg_.head_dim,cfg_.rope_dim,position_,cfg_.rope_base);},Traffic{uint64_t(cfg_.kv_heads)*cfg_.rope_dim*4,uint64_t(cfg_.kv_heads)*cfg_.rope_dim*4,0,0});
+            timed("kv_write","cache[logical_layer,position,:] = current K,V; 每组写入 "+std::to_string(kv_width*sizeof(float))+" bytes",k_,[&]{
+                std::copy(k_.begin(),k_.end(),cache.keys.begin()+position_*kv_width);
+                std::copy(v_.begin(),v_.end(),cache.values.begin()+position_*kv_width);
+            },Traffic{uint64_t(kv_width)*8,uint64_t(kv_width)*8,0,0});
             size_t live=(position_+1)*kv_width;
-            attention(q_,std::span<const float>(cache.keys.data(),live),std::span<const float>(cache.values.data(),live),cfg_.heads,cfg_.kv_heads,cfg_.head_dim,position_+1,attn_,pool_);
-            matvec(*l.o,attn_,projection_,pool_);
-            for (size_t j=0;j<x_.size();++j) x_[j]+=projection_[j];
+            if(log)log->stream()<<"  KV logical_layer="<<logical<<" float_offset="<<position_*kv_width
+                <<" live_shape=["<<position_+1<<','<<cfg_.kv_heads<<','<<cfg_.head_dim<<"] per_K_or_V_live_bytes="<<live*sizeof(float)
+                <<"\n  GQA: kv_head = query_head / "<<cfg_.heads/cfg_.kv_heads<<"; causal positions=[0,"<<position_<<"]\n";
+            AttentionDetails detail;
+            timed("attention","scores=Q*K^T/sqrt(head_dim); p=softmax(scores); output=sum_t p[t]*V[t]",attn_,[&]{
+                attention(q_,std::span<const float>(cache.keys.data(),live),std::span<const float>(cache.values.data(),live),cfg_.heads,cfg_.kv_heads,cfg_.head_dim,position_+1,attn_,pool_,log?&detail:nullptr);
+            },Traffic{uint64_t(cfg_.heads)*cfg_.head_dim*(1+2*(position_+1))*4,uint64_t(attn_.size())*4,0,uint64_t(std::min(pool_.size(),cfg_.heads))*(position_+1)*4});
+            if(log) {
+                auto& out=log->stream();
+                out<<"  Attention head 0: score_ms="<<detail.score_ms<<" softmax_ms="<<detail.softmax_ms<<" weighted_sum_ms="<<detail.weighted_sum_ms<<" (单 head 子步骤，非所有线程合计)\n";
+                log->values("head0 scaled scores",detail.raw_scores);
+                log->values("head0 softmax probabilities",detail.probabilities);
+                double sum=0;for(float p:detail.probabilities)sum+=p;
+                out<<"  head0 probability_sum="<<sum<<"\n";
+                double dot=0;for(size_t j=0;j<cfg_.head_dim;++j)dot+=double(q_[j])*cache.keys[j];
+                out<<"  示例 score[t=0] = dot(Q_head0,K_position0) / sqrt("<<cfg_.head_dim<<") = "<<dot/std::sqrt(double(cfg_.head_dim))<<" (示例使用 double 求和)\n";
+                out<<"  示例 output[head0,0] = sum_t p[t]*V[t,0,0], 第一项="<<detail.probabilities[0]<<" * "<<cache.values[0]<<"\n";
+            }
+            projected("o_projection",*l.o,attn_,projection_);
+            if(log)log->stream()<<"  residual[0]: "<<x_[0]<<" + "<<projection_[0]<<'\n';
+            timed("attention_residual","x[i] += attention_projection[i]",x_,[&]{for(size_t j=0;j<x_.size();++j)x_[j]+=projection_[j];},Traffic{uint64_t(x_.size())*8,uint64_t(x_.size())*4,0,0});
             trace("attention_residual",int(logical),x_);
-            rms_norm(x_,l.ffn_norm,cfg_.eps,norm_);
-            matvec(*l.gate,norm_,gate_,pool_); matvec(*l.up,norm_,up_,pool_);
-            for (size_t j=0;j<gate_.size();++j) gate_[j]=gate_[j]/(1.0f+std::exp(-gate_[j]))*up_[j];
-            matvec(*l.down,gate_,projection_,pool_);
-            for (size_t j=0;j<x_.size();++j) x_[j]+=projection_[j];
+            normalized("ffn_norm",l.ffn_norm);
+            projected("gate_projection",*l.gate,norm_,gate_);
+            projected("up_projection",*l.up,norm_,up_);
+            if(log)log->stream()<<"  SwiGLU first: gate="<<gate_[0]<<" up="<<up_[0]<<" -> gate/(1+exp(-gate))*up\n";
+            timed("swiglu","gate[i] = gate[i]/(1+exp(-gate[i])) * up[i]",gate_,[&]{
+                for(size_t j=0;j<gate_.size();++j)gate_[j]=gate_[j]/(1.0f+std::exp(-gate_[j]))*up_[j];
+            },Traffic{uint64_t(gate_.size())*8,uint64_t(gate_.size())*4,0,0});
+            projected("down_projection",*l.down,gate_,projection_);
+            if(log)log->stream()<<"  residual[0]: "<<x_[0]<<" + "<<projection_[0]<<'\n';
+            timed("ffn_residual","x[i] += ffn_down[i]",x_,[&]{for(size_t j=0;j<x_.size();++j)x_[j]+=projection_[j];},Traffic{uint64_t(x_.size())*8,uint64_t(x_.size())*4,0,0});
             trace("ffn_residual",int(logical),x_);
         }
         if (loop+1<cfg_.loops && !cfg_.skip_loop_norm) {
-            rms_norm(x_,output_norm_,cfg_.eps,norm_); x_=norm_; trace("loop_norm",int((loop+1)*cfg_.layers-1),x_);
+            normalized("loop_final_norm",output_norm_);
+            timed("loop_state_copy","x = normalized state; 下一轮复用物理权重，使用独立 KV Cache",x_,[&]{x_=norm_;},Traffic{uint64_t(x_.size())*4,uint64_t(x_.size())*4,0,0});
+            trace("loop_norm",int((loop+1)*cfg_.layers-1),x_);
         }
     }
+    current_layer=-1;
     if (compute_logits) {
-        rms_norm(x_,output_norm_,cfg_.eps,norm_); matvec(*output_,norm_,logits_,pool_); trace("logits",-1,logits_);
-        for (float v:logits_) if (!std::isfinite(v)) throw std::runtime_error("non-finite logits");
-    }
-    ++position_; return logits_;
+        normalized("final_norm",output_norm_);
+        projected("vocabulary_projection",*output_,norm_,logits_);
+        trace("logits",-1,logits_);
+        for(float v:logits_)if(!std::isfinite(v))throw std::runtime_error("non-finite logits");
+    } else if(log)log->stream()<<"\nSKIP final_norm/vocabulary_projection: 非最后一个 prompt token，只更新 KV Cache；返回的 logits 不代表当前位置。\n";
+    ++position_;
+    if(log){log->stream()<<"position advanced to "<<position_<<'\n';log->end();}
+    return logits_;
 }
 } // namespace ainfer

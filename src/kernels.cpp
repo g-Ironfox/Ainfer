@@ -2,6 +2,7 @@
 #include "ainfer/quant.h"
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <stdexcept>
 namespace ainfer {
 ThreadPool::ThreadPool(size_t threads) {
@@ -42,6 +43,14 @@ void matvec(const Tensor& w, std::span<const float> x, std::span<float> y, Threa
     if (w.shape.size() != 2 || w.shape[0] != x.size() || w.shape[1] != y.size()) throw std::invalid_argument("matvec shape mismatch: " + w.name);
     pool.parallel_for(y.size(),[&](size_t b,size_t e) { for (size_t r = b; r < e; ++r) y[r] = dot_row(w,r,x.data()); });
 }
+void matvec_int8(const Tensor& w,std::span<const float> input,std::span<float> output,ThreadPool& pool) {
+    if(w.shape.size()!=2 || w.shape[0]!=input.size() || w.shape[1]!=output.size())throw std::invalid_argument("matvec shape mismatch: "+w.name);
+    if(w.type!=12 && w.type!=14){matvec(w,input,output,pool);return;}
+    if(input.size()%32)throw std::invalid_argument("INT8 matvec input must be divisible by 32");
+    std::vector<int8_t> quant(input.size());std::vector<float> scales(input.size()/32);
+    for(size_t b=0;b<input.size();b+=32){float amax=0;for(size_t j=0;j<32;++j)amax=std::max(amax,std::abs(input[b+j]));float scale=amax>0?amax/127.0f:1.0f;scales[b/32]=scale;for(size_t j=0;j<32;++j)quant[b+j]=int8_t(std::clamp(int(std::lrint(input[b+j]/scale)),-127,127));}
+    pool.parallel_for(output.size(),[&](size_t b,size_t e){for(size_t r=b;r<e;++r)output[r]=dot_row_int8(w,r,quant.data(),scales.data());});
+}
 void rms_norm(std::span<const float> x, std::span<const float> w, float eps, std::span<float> y) {
     if (x.empty() || w.size() != x.size() || y.size() != x.size()) throw std::invalid_argument("rms_norm shape mismatch");
     double square_sum = 0;
@@ -69,7 +78,7 @@ void softmax(std::span<float> x) {
 }
 void attention(std::span<const float> q, std::span<const float> k, std::span<const float> v,
                size_t heads, size_t kv_heads, size_t dim, size_t tokens,
-               std::span<float> out, ThreadPool& pool) {
+               std::span<float> out, ThreadPool& pool, AttentionDetails* details) {
     size_t width = kv_heads*dim;
     if (!heads || !kv_heads || heads%kv_heads || !dim || !tokens || q.size()!=heads*dim || out.size()!=q.size() || k.size()!=tokens*width || v.size()!=k.size()) throw std::invalid_argument("attention shape mismatch");
     pool.parallel_for(heads,[&](size_t b,size_t e) {
@@ -77,17 +86,27 @@ void attention(std::span<const float> q, std::span<const float> k, std::span<con
         float scale = 1.0f/std::sqrt(float(dim));
         for (size_t h = b; h < e; ++h) {
             size_t kh = h/(heads/kv_heads);
+            auto started = details && h==0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             for (size_t t = 0; t < tokens; ++t) {
                 float sum = 0;
                 for (size_t j = 0; j < dim; ++j) sum += q[h*dim+j] * k[t*width+kh*dim+j];
                 scores[t] = sum*scale;
             }
+            if(details && h==0) {
+                details->score_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+                details->raw_scores=scores;started=std::chrono::steady_clock::now();
+            }
             softmax(scores);
+            if(details && h==0) {
+                details->softmax_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+                details->probabilities=scores;started=std::chrono::steady_clock::now();
+            }
             auto dest = out.subspan(h*dim,dim); std::fill(dest.begin(),dest.end(),0.0f);
             for (size_t t = 0; t < tokens; ++t) {
                 const float* value = v.data()+t*width+kh*dim;
                 for (size_t j = 0; j < dim; ++j) dest[j] += scores[t]*value[j];
             }
+            if(details && h==0) details->weighted_sum_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
         }
     });
 }

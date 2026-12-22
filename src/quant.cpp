@@ -1,6 +1,12 @@
 #include "ainfer/quant.h"
 #include <bit>
 #include <cstring>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include <stdexcept>
 namespace ainfer {
 namespace {
@@ -101,4 +107,66 @@ float dot_row(const Tensor& t, size_t row, const float* x) {
     }
     return sum;
 }
+
+namespace {
+int32_t dot_u8_i8_32(const uint8_t* a,const int8_t* b) {
+#if defined(__AVXVNNI__)
+    auto va=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a));
+    auto vb=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b));
+    auto sum=_mm256_dpbusd_epi32(_mm256_setzero_si256(),va,vb);
+    alignas(32) int32_t lanes[8];_mm256_store_si256(reinterpret_cast<__m256i*>(lanes),sum);
+    int32_t total=0;for(int i=0;i<8;++i)total+=lanes[i];return total;
+#elif defined(__AVX512VNNI__)
+    // A 32-element block is smaller than a 512-bit register; use the safe AVX2 path below.
+    auto va=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a));
+    auto vb=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b));
+    auto pairs=_mm256_maddubs_epi16(va,vb);
+    auto lanes=_mm256_madd_epi16(pairs,_mm256_set1_epi16(1));
+    alignas(32) int32_t sums[8];_mm256_store_si256(reinterpret_cast<__m256i*>(sums),lanes);
+    int32_t total=0;for(int32_t v:sums)total+=v;return total;
+#elif defined(__AVX2__)
+    auto va=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a));
+    auto vb=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b));
+    auto pairs=_mm256_maddubs_epi16(va,vb);
+    auto lanes=_mm256_madd_epi16(pairs,_mm256_set1_epi16(1));
+    alignas(32) int32_t sums[8];_mm256_store_si256(reinterpret_cast<__m256i*>(sums),lanes);
+    int32_t total=0;for(int32_t v:sums)total+=v;return total;
+#else
+    int32_t total=0;for(int i=0;i<32;++i)total+=int32_t(a[i])*int32_t(b[i]);return total;
+#endif
+}
+int32_t sum_i8_32(const int8_t* x) {int32_t s=0;for(int i=0;i<32;++i)s+=x[i];return s;}
+}
+float dot_row_int8(const Tensor& t,size_t row,const int8_t* xq,const float* xs) {
+    const size_t n=size_t(t.shape.at(0));if(row>=t.elements()/n)throw std::out_of_range("tensor row");
+    if(t.type!=12 && t.type!=14) throw std::invalid_argument("dot_row_int8 expects Q4_K or Q6_K");
+    const size_t blocks=n/256; const uint8_t* p=t.data+row*t.row_bytes(); double total=0;
+    for(size_t block=0;block<blocks;++block,p+=type_bytes(t.type)) {
+        const int8_t* xb=xq+block*256; const float* sb=xs+block*8;
+        if(t.type==12) {
+            float d=fp16_to_float(u16(p)),m=fp16_to_float(u16(p+2));const uint8_t* sc=p+4;const uint8_t* qs=p+16;
+            for(int g=0;g<8;++g) {
+                int scale,minimum;if(g<4){scale=sc[g]&63;minimum=sc[g+4]&63;}else{scale=(sc[g+4]&15)|((sc[g-4]>>6)<<4);minimum=(sc[g+4]>>4)|((sc[g]>>6)<<4);}
+                uint8_t unpacked[32];const uint8_t* packed=qs+(g/2)*32;int shift=(g%2)*4;
+                for(int j=0;j<32;++j)unpacked[j]=(packed[j]>>shift)&15;
+                int32_t dot=dot_u8_i8_32(unpacked,xb+g*32),sumx=sum_i8_32(xb+g*32);
+                total+=(double(d*scale)*dot-double(m*minimum)*sumx)*sb[g];
+            }
+        } else {
+            float d=fp16_to_float(u16(p+208));
+            for(int half=0;half<2;++half)for(int g=0;g<4;++g) {
+                int8_t sc0,sc1;std::memcpy(&sc0,p+192+half*8+g*2,1);std::memcpy(&sc1,p+193+half*8+g*2,1);
+                for(int half16=0;half16<2;++half16) {
+                    uint8_t uq[32]{};const uint8_t* low=p+half*64;const uint8_t* high=p+128+half*32;
+                    int start=half*128+g*32+half16*16;int8_t scale=half16?sc1:sc0;
+                    for(int j=0;j<16;++j) {int idx=half16*16+j;int lo=(low[(g%2)*32+idx]>>((g/2)*4))&15;int hi=(high[idx]>>(g*2))&3;uq[j]=uint8_t(lo|(hi<<4));}
+                    int32_t dot=dot_u8_i8_32(uq,xb+start),sumx=0;for(int j=0;j<16;++j)sumx+=xb[start+j];
+                    total+=double(d*scale)*(double(dot)-32.0*sumx)*sb[start/32];
+                }
+            }
+        }
+    }
+    return float(total);
+}
+
 } // namespace ainfer

@@ -4,6 +4,8 @@
 #include <filesystem>
 #include <fstream>
 namespace ainfer {
+class Explain;
+class Profile;
 struct ModelConfig {
     size_t hidden, layers, loops, heads, kv_heads, head_dim, rope_dim, intermediate, vocab;
     size_t trained_context;
@@ -20,6 +22,9 @@ public:
     size_t context() const { return context_; }
     size_t kv_bytes() const;
     void reset();
+    void set_profile(Profile* profile);
+    void set_int8_matvec(bool enabled) { int8_matvec_ = enabled; }
+    void set_explain(Explain* explanation) { explain_ = explanation; }
     // Every token updates all logical-layer caches. Only the last prompt token needs logits.
     const std::vector<float>& forward(int token, bool compute_logits = true);
 private:
@@ -39,5 +44,8 @@ private:
     const Tensor *embedding_, *output_;
     std::vector<float> x_, norm_, q_, k_, v_, attn_, projection_, gate_, up_, logits_;
     std::ofstream trace_;
+    Profile* profile_ = nullptr;
+    bool int8_matvec_ = false;
+    Explain* explain_ = nullptr; // Caller owns the logger; arithmetic stays identical.
 };
 } // namespace ainfer

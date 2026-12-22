@@ -25,11 +25,16 @@ private:
     bool stop_ = false;
 };
 void matvec(const Tensor& weight, std::span<const float> input, std::span<float> output, ThreadPool& pool);
+void matvec_int8(const Tensor& weight, std::span<const float> input, std::span<float> output, ThreadPool& pool);
 void rms_norm(std::span<const float> x, std::span<const float> weight, float eps, std::span<float> y);
 // GGUF Nanbeige Q/K rows have been permuted into adjacent-pair RoPE order.
 void rope(std::span<float> x, size_t heads, size_t head_dim, size_t rot_dim, size_t position, double base);
 void softmax(std::span<float> x);
+struct AttentionDetails {
+    std::vector<float> raw_scores, probabilities;
+    double score_ms=0, softmax_ms=0, weighted_sum_ms=0;
+};
 void attention(std::span<const float> q, std::span<const float> keys, std::span<const float> values,
                size_t heads, size_t kv_heads, size_t head_dim, size_t tokens,
-               std::span<float> out, ThreadPool& pool);
+               std::span<float> out, ThreadPool& pool, AttentionDetails* details = nullptr);
 } // namespace ainfer
