@@ -24,11 +24,20 @@ private:
     size_t count_ = 0, remaining_ = 0, epoch_ = 0;
     bool stop_ = false;
 };
+struct MatVecOutput {
+    const Tensor* weight = nullptr;
+    std::span<float> output;
+};
 void matvec(const Tensor& weight, std::span<const float> input, std::span<float> output, ThreadPool& pool);
+// Run several output projections with one thread-pool dispatch. All tasks share input.
+void matvec_fused(std::span<const MatVecOutput> tasks, std::span<const float> input, ThreadPool& pool);
 void quantize_int8(std::span<const float> input, std::span<int8_t> quantized, std::span<float> scales,
                    std::span<int32_t> sum16 = {});
 void matvec_int8_quantized(const Tensor& weight, std::span<const int8_t> quantized, std::span<const float> scales,
                            std::span<const int32_t> sum16, std::span<float> output, ThreadPool& pool);
+void matvec_int8_quantized_fused(std::span<const MatVecOutput> tasks,
+                                  std::span<const int8_t> quantized, std::span<const float> scales,
+                                  std::span<const int32_t> sum16, ThreadPool& pool);
 inline void matvec_int8_quantized(const Tensor& weight, std::span<const int8_t> quantized,
                                   std::span<const float> scales, std::span<float> output, ThreadPool& pool) {
     matvec_int8_quantized(weight, quantized, scales, {}, output, pool);

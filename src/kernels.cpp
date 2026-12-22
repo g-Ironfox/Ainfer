@@ -43,6 +43,26 @@ void matvec(const Tensor& w, std::span<const float> x, std::span<float> y, Threa
     if (w.shape.size() != 2 || w.shape[0] != x.size() || w.shape[1] != y.size()) throw std::invalid_argument("matvec shape mismatch: " + w.name);
     pool.parallel_for(y.size(),[&](size_t b,size_t e) { for (size_t r = b; r < e; ++r) y[r] = dot_row(w,r,x.data()); });
 }
+void matvec_fused(std::span<const MatVecOutput> tasks, std::span<const float> input, ThreadPool& pool) {
+    if (tasks.empty()) throw std::invalid_argument("matvec_fused requires at least one task");
+    std::vector<size_t> ends; ends.reserve(tasks.size());
+    size_t total_rows = 0;
+    for (const auto& task : tasks) {
+        if (!task.weight || task.weight->shape.size() != 2 || task.weight->shape[0] != input.size() ||
+            task.weight->shape[1] != task.output.size())
+            throw std::invalid_argument("fused matvec shape mismatch");
+        total_rows += task.output.size(); ends.push_back(total_rows);
+    }
+    pool.parallel_for(total_rows, [&](size_t b, size_t e) {
+        for (size_t index = b; index < e; ++index) {
+            const auto it = std::upper_bound(ends.begin(), ends.end(), index);
+            const size_t ti = size_t(it - ends.begin());
+            const size_t begin = ti ? ends[ti-1] : 0;
+            const auto& task = tasks[ti];
+            task.output[index-begin] = dot_row(*task.weight, index-begin, input.data());
+        }
+    });
+}
 void quantize_int8(std::span<const float> input,std::span<int8_t> quantized,std::span<float> scales,std::span<int32_t> sum16) {
     if(input.size()%32 || quantized.size()<input.size() || scales.size()<(input.size()+31)/32 ||
        (!sum16.empty() && sum16.size() < (input.size()+15)/16)) throw std::invalid_argument("INT8 quantization shape mismatch");
@@ -64,6 +84,33 @@ void matvec_int8_quantized(const Tensor& w,std::span<const int8_t> quantized,std
     if(w.type!=12 && w.type!=14)throw std::invalid_argument("INT8 matvec expects quantized weight: "+w.name);
     if(!sum16.empty() && sum16.size() < quantized.size()/16) throw std::invalid_argument("INT8 activation sum shape mismatch");
     pool.parallel_for(output.size(),[&](size_t b,size_t e){for(size_t r=b;r<e;++r)output[r]=dot_row_int8(w,r,quantized.data(),scales.data(),sum16.empty()?nullptr:sum16.data());});
+}
+void matvec_int8_quantized_fused(std::span<const MatVecOutput> tasks,
+                                  std::span<const int8_t> quantized, std::span<const float> scales,
+                                  std::span<const int32_t> sum16, ThreadPool& pool) {
+    if (tasks.empty()) throw std::invalid_argument("fused INT8 matvec requires at least one task");
+    if (quantized.empty() || quantized.size()%32 || scales.size() < quantized.size()/32 ||
+        (!sum16.empty() && sum16.size() < quantized.size()/16))
+        throw std::invalid_argument("fused INT8 activation shape mismatch");
+    std::vector<size_t> ends; ends.reserve(tasks.size());
+    size_t total_rows = 0;
+    for (const auto& task : tasks) {
+        if (!task.weight || task.weight->shape.size()!=2 || task.weight->shape[0]!=quantized.size() ||
+            task.weight->shape[1]!=task.output.size() || (task.weight->type!=12 && task.weight->type!=14))
+            throw std::invalid_argument("fused INT8 matvec shape mismatch");
+        total_rows += task.output.size(); ends.push_back(total_rows);
+    }
+    const int32_t* sums = sum16.empty() ? nullptr : sum16.data();
+    pool.parallel_for(total_rows, [&](size_t b, size_t e) {
+        for (size_t index=b; index<e; ++index) {
+            const auto it = std::upper_bound(ends.begin(), ends.end(), index);
+            const size_t ti = size_t(it - ends.begin());
+            const size_t begin = ti ? ends[ti-1] : 0;
+            const auto& task = tasks[ti];
+            const size_t row = index-begin;
+            task.output[row] = dot_row_int8(*task.weight, row, quantized.data(), scales.data(), sums);
+        }
+    });
 }
 void matvec_int8(const Tensor& w,std::span<const float> input,std::span<float> output,ThreadPool& pool) {
     if(w.shape.size()!=2 || w.shape[0]!=input.size() || w.shape[1]!=output.size())throw std::invalid_argument("matvec shape mismatch: "+w.name);

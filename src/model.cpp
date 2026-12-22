@@ -119,6 +119,34 @@ const std::vector<float>& Model::forward(int token,bool compute_logits) {
                                   output,pool_);
         },Traffic{weight.bytes+uint64_t(input.size())*4,uint64_t(output.size())*4,weight.bytes,(weight.type==12 || weight.type==14)?uint64_t(std::min(pool_.size(),output.size()))*256*4:0});
     };
+    auto projected_group=[&](const std::string& name,std::initializer_list<MatVecOutput> outputs,
+                             std::span<const float> input) {
+        const std::span<const MatVecOutput> tasks(outputs.begin(), outputs.size());
+        uint64_t read=0,write=0,weights=0; size_t max_rows=0; bool quantized=int8_matvec_;
+        for(const auto& task:tasks) {
+            if(!task.weight) throw std::invalid_argument("null fused projection weight");
+            if(log) log->matrix(*task.weight,input);
+            read += task.weight->bytes + uint64_t(input.size())*4;
+            write += uint64_t(task.output.size())*4;
+            weights += task.weight->bytes;
+            max_rows=std::max(max_rows,task.output.size());
+            quantized = quantized && (task.weight->type==12 || task.weight->type==14);
+        }
+        const uint64_t scratch=quantized?uint64_t(std::min(pool_.size(),max_rows))*256*4:0;
+        timed(name,"fused projections: shared input shape=["+std::to_string(input.size())+"] outputs="+
+              std::to_string(tasks.size()),tasks.front().output,[&]{
+            if(!quantized) { matvec_fused(tasks,input,pool_); return; }
+            if(!int8_cache_valid_ || int8_cached_input_!=input.data() || int8_cached_size_!=input.size()) {
+                quantize_int8(input,std::span<int8_t>(int8_quant_.data(),input.size()),
+                              std::span<float>(int8_scales_.data(),(input.size()+31)/32),
+                              std::span<int32_t>(int8_sum16_.data(),(input.size()+15)/16));
+                int8_cached_input_=input.data(); int8_cached_size_=input.size(); int8_cache_valid_=true;
+            }
+            matvec_int8_quantized_fused(tasks,std::span<const int8_t>(int8_quant_.data(),input.size()),
+                std::span<const float>(int8_scales_.data(),(input.size()+31)/32),
+                std::span<const int32_t>(int8_sum16_.data(),(input.size()+15)/16),pool_);
+        },Traffic{read,write,weights,scratch});
+    };
     if(log)log->stream()<<"  embedding tensor="<<embedding_->name<<" token_row="<<token<<" type="<<type_name(embedding_->type)
                          <<" row_bytes="<<embedding_->row_bytes()<<"\n";
     timed("embedding","x = dequant(token_embd.weight[token,:])",x_,[&]{dequantize_row(*embedding_,size_t(token),x_.data());},Traffic{embedding_->row_bytes(),uint64_t(x_.size())*4,embedding_->row_bytes(),0});
@@ -130,9 +158,7 @@ const std::vector<float>& Model::forward(int token,bool compute_logits) {
             current_layer=int(logical);
             if(log)log->layer(loop,i,logical);
             normalized("attn_norm",l.attn_norm);
-            projected("q_projection",*l.q,norm_,q_);
-            projected("k_projection",*l.k,norm_,k_);
-            projected("v_projection",*l.v,norm_,v_);
+            projected_group("qkv_projection",{{l.q,q_},{l.k,k_},{l.v,v_}},norm_);
             if(log)log->rotation(q_,cfg_.rope_dim,position_,cfg_.rope_base);
             timed("q_rope","Q adjacent-pair rotation; shape=["+std::to_string(cfg_.heads)+","+std::to_string(cfg_.head_dim)+"]",q_,[&]{rope(q_,cfg_.heads,cfg_.head_dim,cfg_.rope_dim,position_,cfg_.rope_base);},Traffic{uint64_t(cfg_.heads)*cfg_.rope_dim*4,uint64_t(cfg_.heads)*cfg_.rope_dim*4,0,0});
             if(log)log->rotation(k_,cfg_.rope_dim,position_,cfg_.rope_base);
@@ -165,8 +191,7 @@ const std::vector<float>& Model::forward(int token,bool compute_logits) {
             timed("attention_residual","x[i] += attention_projection[i]",x_,[&]{for(size_t j=0;j<x_.size();++j)x_[j]+=projection_[j];},Traffic{uint64_t(x_.size())*8,uint64_t(x_.size())*4,0,0});
             trace("attention_residual",int(logical),x_);
             normalized("ffn_norm",l.ffn_norm);
-            projected("gate_projection",*l.gate,norm_,gate_);
-            projected("up_projection",*l.up,norm_,up_);
+            projected_group("gate_up_projection",{{l.gate,gate_},{l.up,up_}},norm_);
             if(log)log->stream()<<"  SwiGLU first: gate="<<gate_[0]<<" up="<<up_[0]<<" -> gate/(1+exp(-gate))*up\n";
             timed("swiglu","gate[i] = gate[i]/(1+exp(-gate[i])) * up[i]",gate_,[&]{
                 for(size_t j=0;j<gate_.size();++j)gate_[j]=gate_[j]/(1.0f+std::exp(-gate_[j]))*up_[j];

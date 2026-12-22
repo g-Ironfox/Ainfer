@@ -167,7 +167,7 @@ float dot_row_int8(const Tensor& t,size_t row,const int8_t* xq,const float* xs,c
     if(t.type!=12 && t.type!=14) throw std::invalid_argument("dot_row_int8 expects Q4_K or Q6_K");
     const size_t blocks=n/256; const uint8_t* p=t.data+row*t.row_bytes();
     // Two independent accumulators shorten the floating-point dependency chain.
-    double total0=0, total1=0;
+    float total0=0.0f, total1=0.0f;
     for(size_t block=0;block<blocks;++block,p+=type_bytes(t.type)) {
         const int8_t* xb=xq+block*256; const float* sb=xs+block*8;
         if(t.type==12) {
@@ -191,7 +191,11 @@ float dot_row_int8(const Tensor& t,size_t row,const int8_t* xq,const float* xs,c
                 for(int j=0;j<32;++j)unpacked[j]=(packed[j]>>shift)&15;
                 dot=dot_u8_i8_32(unpacked,xg);
 #endif
-                const double term=(double(d*scale)*dot-double(m*minimum)*sumx)*sb[g];
+                // The integer dot is already reduced to int32. Keeping the
+                // scale correction in float avoids an INT32 -> double conversion
+                // and a scalar double dependency chain for every quant block.
+                const float term=(d*float(scale)*float(dot) -
+                                  m*float(minimum)*float(sumx))*sb[g];
                 if(g & 1) total1 += term; else total0 += term;
             }
         } else {
@@ -230,13 +234,13 @@ float dot_row_int8(const Tensor& t,size_t row,const int8_t* xq,const float* xs,c
 #endif
                     const size_t sum_index = block*16 + size_t(start)/16;
                     const int32_t sumx = sum16 ? sum16[sum_index] : sum_i8_16(x16);
-                    const double term=double(d*scale)*(double(dot)-32.0*sumx)*sb[start/32];
+                    const float term=d*float(scale)*(float(dot)-32.0f*float(sumx))*sb[start/32];
                     if(half16 & 1) total1 += term; else total0 += term;
                 }
             }
         }
     }
-    return float(total0 + total1);
+    return total0 + total1;
 }
 
 } // namespace ainfer

@@ -96,6 +96,14 @@ void test_kernels() {
     attention(q2,k2,v2,2,1,2,2,o2,pool);close(o2[0],4);close(o2[1],6);close(o2[2],4);close(o2[3],6);
     std::array<float,8> matrix{1,2,3,4,5,6,7,8};Tensor t{"matrix",{4,2},0,0,32,reinterpret_cast<const uint8_t*>(matrix.data())};
     std::array<float,2> mv{}; matvec(t,x,mv,pool);close(mv[0],30);close(mv[1],70);
+    std::array<float,12> matrix2{2,0,1, 0,1,2, 1,1,1, 3,2,1};
+    Tensor t2{"matrix2",{4,3},0,0,48,reinterpret_cast<const uint8_t*>(matrix2.data())};
+    std::array<float,3> mv2{}, fused2{}; std::array<float,2> fused1{};
+    matvec(t2,x,mv2,pool);
+    std::array<MatVecOutput,2> fused_tasks{{{&t,fused1},{&t2,fused2}}};
+    matvec_fused(fused_tasks,x,pool);
+    for(size_t i=0;i<fused1.size();++i)close(fused1[i],mv[i]);
+    for(size_t i=0;i<fused2.size();++i)close(fused2[i],mv2[i]);
 }
 void test_bad_file() {
     auto p=std::filesystem::temp_directory_path()/"ainfer-truncated-test.gguf";

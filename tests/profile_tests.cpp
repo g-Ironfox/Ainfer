@@ -23,7 +23,7 @@ int main(int argc,char** argv){
             require(expected==*actual,"profiling must preserve exact logits");
         }
         profile.save();
-        require(profile.records()==210,"three tokens should produce 207 operators and 3 forward stages");
+        require(profile.records()==174,"fused projections should produce 171 operators and 3 forward stages");
         auto csv=prefix;csv+=".steps.csv";auto report=prefix;report+=".md";
         auto steps=read(csv);require(steps.find("logical_read_bytes")!=std::string::npos,"traffic columns missing");
         require(steps.find("\"kv_write\"")!=std::string::npos,"KV measurement missing");
@@ -45,3 +45,4 @@ int main(int argc,char** argv){
         std::cout<<"Profile/explain parity and telemetry tests passed\n";return 0;
     }catch(const std::exception& e){std::cerr<<"FAILED: "<<e.what()<<'\n';return 1;}
 }
+
