@@ -43,6 +43,16 @@ void test_quant() {
     Tensor t{"test",{256,1},12,0,144,q4.data()};
     double ref=0;for (size_t i=0;i<256;++i) ref+=double(expected[i])*input[i];
     close(dot_row(t,0,input.data()),float(ref),1e-3f);
+    std::array<int8_t,256> q4_input_q{}; std::array<float,8> q4_input_scale{};
+    for (size_t i=0;i<q4_input_q.size();++i) q4_input_q[i]=int8_t(int(i*29%255)-127);
+    for (size_t i=0;i<q4_input_scale.size();++i) q4_input_scale[i]=0.002f+float(i)*0.0005f;
+    double q4_ref=0;
+    for (size_t i=0;i<256;++i) q4_ref+=double(expected[i])*double(q4_input_q[i])*q4_input_scale[i/32];
+    close(dot_row_int8(t,0,q4_input_q.data(),q4_input_scale.data()),float(q4_ref),2e-3f);
+    std::array<int32_t,16> q4_sum16{};
+    for (size_t b=0;b<q4_input_q.size();b+=16)
+        for (size_t j=0;j<16;++j) q4_sum16[b/16] += q4_input_q[b+j];
+    close(dot_row_int8(t,0,q4_input_q.data(),q4_input_scale.data(),q4_sum16.data()),float(q4_ref),2e-3f);
     std::array<uint8_t,210> q6{}; put16(q6.data()+208,0x3800);
     for (int g=0;g<16;++g) q6[size_t(192+g)]=uint8_t(int8_t(g-8));
     for (int i=0;i<256;++i) {
@@ -61,6 +71,10 @@ void test_quant() {
     double q6_ref=0;
     for (size_t i=0;i<256;++i) q6_ref+=double(expected[i])*double(input_q[i])*input_scale[i/32];
     close(dot_row_int8(t,0,input_q.data(),input_scale.data()),float(q6_ref),2e-3f);
+    std::array<int32_t,16> sum16{};
+    for (size_t b=0;b<input_q.size();b+=16)
+        for (size_t j=0;j<16;++j) sum16[b/16] += input_q[b+j];
+    close(dot_row_int8(t,0,input_q.data(),input_scale.data(),sum16.data()),float(q6_ref),2e-3f);
 }
 void test_kernels() {
     ThreadPool pool(4);

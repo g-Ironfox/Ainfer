@@ -111,11 +111,17 @@ float dot_row(const Tensor& t, size_t row, const float* x) {
 namespace {
 #if defined(__AVX2__)
 inline int32_t reduce_i32x8(__m256i v) {
-    alignas(32) int32_t lanes[8];
-    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), v);
-    int32_t total = 0;
-    for (int32_t x : lanes) total += x;
-    return total;
+    // Keep the horizontal reduction in registers. The old implementation
+    // stored all eight lanes to a stack buffer before summing them.
+    const auto pair_sums = _mm256_hadd_epi32(v, v);
+    const auto quad_sums = _mm256_hadd_epi32(pair_sums, pair_sums);
+    return _mm_cvtsi128_si32(_mm256_castsi256_si128(quad_sums)) +
+           _mm_cvtsi128_si32(_mm256_extracti128_si256(quad_sums, 1));
+}
+inline int32_t reduce_i32x4(__m128i v) {
+    const auto pair_sums = _mm_hadd_epi32(v, v);
+    const auto quad_sum = _mm_hadd_epi32(pair_sums, pair_sums);
+    return _mm_cvtsi128_si32(quad_sum);
 }
 inline int32_t dot_u8_i8_32_vec(__m256i a, __m256i b) {
 #if defined(__AVXVNNI__)
@@ -139,18 +145,14 @@ inline int32_t dot_u8_i8_32(const uint8_t* a, const int8_t* b) {
 }
 inline int32_t dot_u8_i8_16_vec(__m128i a, __m128i b) {
 #if defined(__AVXVNNI__)
-    alignas(16) int32_t lanes[4];
-    _mm_store_si128(reinterpret_cast<__m128i*>(lanes),
-                    _mm_dpbusd_epi32(_mm_setzero_si128(), a, b));
+    return reduce_i32x4(_mm_dpbusd_epi32(_mm_setzero_si128(), a, b));
 #else
     const auto au = _mm_cvtepu8_epi16(a);
     const auto bs = _mm_cvtepi8_epi16(b);
     const auto products = _mm_mullo_epi16(au, bs);
     const auto values = _mm_madd_epi16(products, _mm_set1_epi16(1));
-    alignas(16) int32_t lanes[4];
-    _mm_store_si128(reinterpret_cast<__m128i*>(lanes), values);
+    return reduce_i32x4(values);
 #endif
-    return lanes[0] + lanes[1] + lanes[2] + lanes[3];
 }
 #else
 int32_t dot_u8_i8_32(const uint8_t* a, const int8_t* b) {
@@ -160,10 +162,12 @@ int32_t dot_u8_i8_32(const uint8_t* a, const int8_t* b) {
 int32_t sum_i8_32(const int8_t* x) {int32_t s=0;for(int i=0;i<32;++i)s+=x[i];return s;}
 int32_t sum_i8_16(const int8_t* x) {int32_t s=0;for(int i=0;i<16;++i)s+=x[i];return s;}
 }
-float dot_row_int8(const Tensor& t,size_t row,const int8_t* xq,const float* xs) {
+float dot_row_int8(const Tensor& t,size_t row,const int8_t* xq,const float* xs,const int32_t* sum16) {
     const size_t n=size_t(t.shape.at(0));if(row>=t.elements()/n)throw std::out_of_range("tensor row");
     if(t.type!=12 && t.type!=14) throw std::invalid_argument("dot_row_int8 expects Q4_K or Q6_K");
-    const size_t blocks=n/256; const uint8_t* p=t.data+row*t.row_bytes(); double total=0;
+    const size_t blocks=n/256; const uint8_t* p=t.data+row*t.row_bytes();
+    // Two independent accumulators shorten the floating-point dependency chain.
+    double total0=0, total1=0;
     for(size_t block=0;block<blocks;++block,p+=type_bytes(t.type)) {
         const int8_t* xb=xq+block*256; const float* sb=xs+block*8;
         if(t.type==12) {
@@ -172,7 +176,9 @@ float dot_row_int8(const Tensor& t,size_t row,const int8_t* xq,const float* xs) 
                 int scale,minimum;if(g<4){scale=sc[g]&63;minimum=sc[g+4]&63;}else{scale=(sc[g+4]&15)|((sc[g-4]>>6)<<4);minimum=(sc[g+4]>>4)|((sc[g]>>6)<<4);}
                 const uint8_t* packed=qs+(g/2)*32;
                 const int8_t* xg=xb+g*32;
-                int32_t dot, sumx=sum_i8_32(xg);
+                int32_t dot;
+                const size_t sum_index = block*16 + size_t(g)*2;
+                const int32_t sumx = sum16 ? sum16[sum_index] + sum16[sum_index+1] : sum_i8_32(xg);
 #if defined(__AVX2__)
                 const auto bytes=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(packed));
                 const auto mask=_mm256_set1_epi8(0x0f);
@@ -185,7 +191,8 @@ float dot_row_int8(const Tensor& t,size_t row,const int8_t* xq,const float* xs) 
                 for(int j=0;j<32;++j)unpacked[j]=(packed[j]>>shift)&15;
                 dot=dot_u8_i8_32(unpacked,xg);
 #endif
-                total+=(double(d*scale)*dot-double(m*minimum)*sumx)*sb[g];
+                const double term=(double(d*scale)*dot-double(m*minimum)*sumx)*sb[g];
+                if(g & 1) total1 += term; else total0 += term;
             }
         } else {
             float d=fp16_to_float(u16(p+208));
@@ -221,13 +228,15 @@ float dot_row_int8(const Tensor& t,size_t row,const int8_t* xq,const float* xs) 
                         dot+=int32_t(lo|(hi<<4))*int32_t(x16[j]);
                     }
 #endif
-                    int32_t sumx=sum_i8_16(x16);
-                    total+=double(d*scale)*(double(dot)-32.0*sumx)*sb[start/32];
+                    const size_t sum_index = block*16 + size_t(start)/16;
+                    const int32_t sumx = sum16 ? sum16[sum_index] : sum_i8_16(x16);
+                    const double term=double(d*scale)*(double(dot)-32.0*sumx)*sb[start/32];
+                    if(half16 & 1) total1 += term; else total0 += term;
                 }
             }
         }
     }
-    return float(total);
+    return float(total0 + total1);
 }
 
 } // namespace ainfer

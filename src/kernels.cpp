@@ -43,24 +43,34 @@ void matvec(const Tensor& w, std::span<const float> x, std::span<float> y, Threa
     if (w.shape.size() != 2 || w.shape[0] != x.size() || w.shape[1] != y.size()) throw std::invalid_argument("matvec shape mismatch: " + w.name);
     pool.parallel_for(y.size(),[&](size_t b,size_t e) { for (size_t r = b; r < e; ++r) y[r] = dot_row(w,r,x.data()); });
 }
-void quantize_int8(std::span<const float> input,std::span<int8_t> quantized,std::span<float> scales) {
-    if(input.size()%32 || quantized.size()<input.size() || scales.size()<(input.size()+31)/32) throw std::invalid_argument("INT8 quantization shape mismatch");
+void quantize_int8(std::span<const float> input,std::span<int8_t> quantized,std::span<float> scales,std::span<int32_t> sum16) {
+    if(input.size()%32 || quantized.size()<input.size() || scales.size()<(input.size()+31)/32 ||
+       (!sum16.empty() && sum16.size() < (input.size()+15)/16)) throw std::invalid_argument("INT8 quantization shape mismatch");
     for(size_t b=0;b<input.size();b+=32){
         float amax=0;for(size_t j=0;j<32;++j)amax=std::max(amax,std::abs(input[b+j]));
         float scale=amax>0?amax/127.0f:1.0f;scales[b/32]=scale;
-        for(size_t j=0;j<32;++j)quantized[b+j]=int8_t(std::clamp(int(std::lrint(input[b+j]/scale)),-127,127));
+        int32_t s0=0,s1=0;
+        for(size_t j=0;j<32;++j) {
+            const int8_t q=int8_t(std::clamp(int(std::lrint(input[b+j]/scale)),-127,127));
+            quantized[b+j]=q;
+            if(j<16) s0 += q; else s1 += q;
+        }
+        if(!sum16.empty()) { sum16[b/16]=s0; sum16[b/16+1]=s1; }
     }
 }
-void matvec_int8_quantized(const Tensor& w,std::span<const int8_t> quantized,std::span<const float> scales,std::span<float> output,ThreadPool& pool) {
+void matvec_int8_quantized(const Tensor& w,std::span<const int8_t> quantized,std::span<const float> scales,
+                           std::span<const int32_t> sum16,std::span<float> output,ThreadPool& pool) {
     if(w.shape.size()!=2 || w.shape[0]!=quantized.size() || w.shape[1]!=output.size() || quantized.size()%32 || scales.size()<quantized.size()/32)throw std::invalid_argument("INT8 matvec shape mismatch: "+w.name);
     if(w.type!=12 && w.type!=14)throw std::invalid_argument("INT8 matvec expects quantized weight: "+w.name);
-    pool.parallel_for(output.size(),[&](size_t b,size_t e){for(size_t r=b;r<e;++r)output[r]=dot_row_int8(w,r,quantized.data(),scales.data());});
+    if(!sum16.empty() && sum16.size() < quantized.size()/16) throw std::invalid_argument("INT8 activation sum shape mismatch");
+    pool.parallel_for(output.size(),[&](size_t b,size_t e){for(size_t r=b;r<e;++r)output[r]=dot_row_int8(w,r,quantized.data(),scales.data(),sum16.empty()?nullptr:sum16.data());});
 }
 void matvec_int8(const Tensor& w,std::span<const float> input,std::span<float> output,ThreadPool& pool) {
     if(w.shape.size()!=2 || w.shape[0]!=input.size() || w.shape[1]!=output.size())throw std::invalid_argument("matvec shape mismatch: "+w.name);
     if(w.type!=12 && w.type!=14){matvec(w,input,output,pool);return;}
     std::vector<int8_t> quantized(input.size());std::vector<float> scales((input.size()+31)/32);
-    quantize_int8(input,quantized,scales);matvec_int8_quantized(w,quantized,scales,output,pool);
+    std::vector<int32_t> sum16((input.size()+15)/16);
+    quantize_int8(input,quantized,scales,sum16);matvec_int8_quantized(w,quantized,scales,sum16,output,pool);
 }
 void rms_norm(std::span<const float> x, std::span<const float> w, float eps, std::span<float> y) {
     if (x.empty() || w.size() != x.size() || y.size() != x.size()) throw std::invalid_argument("rms_norm shape mismatch");

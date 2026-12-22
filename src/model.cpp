@@ -51,7 +51,9 @@ Model::Model(const Gguf& f,size_t context,size_t threads,const std::filesystem::
     caches_.resize(cfg_.layers*cfg_.loops);
     for (auto& c:caches_) { c.keys.resize(context_*kv); c.values.resize(context_*kv); }
     x_.resize(h); norm_.resize(h); q_.resize(q); k_.resize(kv); v_.resize(kv);
-    const size_t int8_width=std::max({h,q,kv,ff}); int8_quant_.resize(int8_width); int8_scales_.resize((int8_width+31)/32);
+    const size_t int8_width=std::max({h,q,kv,ff});
+    int8_quant_.resize(int8_width); int8_scales_.resize((int8_width+31)/32);
+    int8_sum16_.resize((int8_width+15)/16);
     attn_.resize(q); projection_.resize(h); gate_.resize(ff); up_.resize(ff); logits_.resize(cfg_.vocab);
     if (!trace_path.empty()) {
         trace_.open(trace_path);
@@ -106,10 +108,15 @@ const std::vector<float>& Model::forward(int token,bool compute_logits) {
         timed(name,"y[row] = sum_j dequant(W[row,j]) * x[j]; input=["+std::to_string(input.size())+"] output=["+std::to_string(output.size())+"]",output,[&]{
             if(!int8_matvec_ || (weight.type!=12 && weight.type!=14)) { matvec(weight,input,output,pool_); return; }
             if(!int8_cache_valid_ || int8_cached_input_!=input.data() || int8_cached_size_!=input.size()) {
-                quantize_int8(input,std::span<int8_t>(int8_quant_.data(),input.size()),std::span<float>(int8_scales_.data(),(input.size()+31)/32));
+                quantize_int8(input,std::span<int8_t>(int8_quant_.data(),input.size()),
+                              std::span<float>(int8_scales_.data(),(input.size()+31)/32),
+                              std::span<int32_t>(int8_sum16_.data(),(input.size()+15)/16));
                 int8_cached_input_=input.data(); int8_cached_size_=input.size(); int8_cache_valid_=true;
             }
-            matvec_int8_quantized(weight,std::span<const int8_t>(int8_quant_.data(),input.size()),std::span<const float>(int8_scales_.data(),(input.size()+31)/32),output,pool_);
+            matvec_int8_quantized(weight,std::span<const int8_t>(int8_quant_.data(),input.size()),
+                                  std::span<const float>(int8_scales_.data(),(input.size()+31)/32),
+                                  std::span<const int32_t>(int8_sum16_.data(),(input.size()+15)/16),
+                                  output,pool_);
         },Traffic{weight.bytes+uint64_t(input.size())*4,uint64_t(output.size())*4,weight.bytes,(weight.type==12 || weight.type==14)?uint64_t(std::min(pool_.size(),output.size()))*256*4:0});
     };
     if(log)log->stream()<<"  embedding tensor="<<embedding_->name<<" token_row="<<token<<" type="<<type_name(embedding_->type)

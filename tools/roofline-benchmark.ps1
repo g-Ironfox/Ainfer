@@ -3,14 +3,16 @@ param(
   [string]$Model = "$PSScriptRoot\..\Nanbeige4.3-3B-Uncensored-Q4_K_M.gguf",
   [string]$Out = "$PSScriptRoot\..\build\roofline-benchmark.csv",
   [int[]]$Threads = @(1,2,4,8,16),
-  [int]$Repeats = 1
+  [int]$Repeats = 1,
+  [int]$MaxTokens = 8,
+  [string[]]$Modes = @('fp32','int8')
 )
 $ErrorActionPreference = 'Stop'
 $rows = @()
 function Run-One([string]$mode, [int]$threads, [int]$repeat) {
   $psi = [Diagnostics.ProcessStartInfo]::new()
   $psi.FileName = (Resolve-Path $Exe).Path
-  $args = @('--model',(Resolve-Path $Model).Path,'--raw','--prompt','1+1=','--max-tokens','2','--ctx','32','--threads',"$threads")
+  $args = @('--model',(Resolve-Path $Model).Path,'--raw','--prompt','1+1=','--max-tokens',"$MaxTokens",'--ctx','32','--threads',"$threads")
   if ($mode -eq 'int8') { $args += '--int8-matvec' }
   $psi.Arguments = (($args | ForEach-Object { if ($_ -match '[ ]') { '"' + $_.Replace('"','\"') + '"' } else { $_ } }) -join ' ')
   $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
@@ -27,7 +29,7 @@ function Run-One([string]$mode, [int]$threads, [int]$repeat) {
     decode_tok_s=[double]$decode.Groups[3].Value; output=($stdout.Trim())
   }
 }
-foreach ($mode in @('fp32','int8')) {
+foreach ($mode in $Modes) {
   foreach ($t in $Threads) {
     foreach ($r in 1..$Repeats) {
       Write-Host "running $mode threads=$t repeat=$r"
@@ -37,4 +39,5 @@ foreach ($mode in @('fp32','int8')) {
 }
 $rows | Export-Csv -NoTypeInformation -Encoding UTF8 $Out
 $rows | Format-Table mode,threads,wall_s,prompt_tok_s,decode_tok_s,output
+
 
