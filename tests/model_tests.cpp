@@ -37,6 +37,27 @@ int main(int argc,char** argv) {
         auto fast=int8.forward(t.bos());
         float max_err=0, max_abs=0; for(size_t i=0;i<a.size();++i){if(!std::isfinite(fast[i]))throw std::runtime_error("int8 nonfinite logits"); max_err=std::max(max_err,std::abs(fast[i]-a[i])); max_abs=std::max(max_abs,std::abs(a[i]));}
         require(max_err<1.0f,"experimental INT8 logits error too large"); std::cout<<"INT8 first-token max_abs_logit_error="<<max_err<<" baseline_max_abs="<<max_abs<<"\n";
+        std::vector<int> batch_tokens;
+        for(int i=0;i<17;++i) batch_tokens.push_back(i==0?t.bos():262+i);
+        Model sequential_batch(f,32,4); sequential_batch.set_int8_matvec(true);
+        const std::vector<float>* sequential_logits=nullptr;
+        for(int id:batch_tokens) sequential_logits=&sequential_batch.forward(id);
+        Model batched(f,32,4); batched.set_int8_matvec(true);
+        require(batched.supports_batched_prefill(),"Q4/Q6 model should support batched prefill");
+        const auto& batch_logits=batched.forward_batch(batch_tokens);
+        require(batched.position()==batch_tokens.size(),"batch position update");
+        float batch_error=0;
+        for(size_t i=0;i<batch_logits.size();++i)
+            batch_error=std::max(batch_error,std::abs(batch_logits[i]-(*sequential_logits)[i]));
+        require(batch_error<1.0f,"batched prefill logits diverge from sequential INT8");
+        auto sequential_next=sequential_batch.forward(300);
+        auto batched_next=batched.forward(300);
+        float continuation_error=0;
+        for(size_t i=0;i<batched_next.size();++i)
+            continuation_error=std::max(continuation_error,std::abs(batched_next[i]-sequential_next[i]));
+        require(continuation_error<1.0f,"batched KV cache diverges on decode continuation");
+        std::cout<<"Batched prefill 17-token max_logit_error="<<batch_error
+                 <<" continuation_error="<<continuation_error<<"\n";
         std::cout<<"Model integration passed: tokenizer, context limit, KV reset, 1/4-thread consistency\n";
         return 0;
     } catch(const std::exception& e) {std::cerr<<"FAILED: "<<e.what()<<'\n';return 1;}

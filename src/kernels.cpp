@@ -1,6 +1,7 @@
 #include "ainfer/kernels.h"
 #include "ainfer/quant.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <chrono>
 #include <stdexcept>
@@ -85,7 +86,38 @@ void matvec_int8_quantized(const Tensor& w,std::span<const int8_t> quantized,std
     if(!sum16.empty() && sum16.size() < quantized.size()/16) throw std::invalid_argument("INT8 activation sum shape mismatch");
     pool.parallel_for(output.size(),[&](size_t b,size_t e){for(size_t r=b;r<e;++r)output[r]=dot_row_int8(w,r,quantized.data(),scales.data(),sum16.empty()?nullptr:sum16.data());});
 }
-template<size_t Rows>
+void matmul_int8_quantized_batch_fused(std::span<const BatchMatVecOutput> tasks,
+    size_t batch, size_t input_width, std::span<const int8_t> quantized,
+    std::span<const float> scales, std::span<const int32_t> sum16, ThreadPool& pool) {
+    if(tasks.empty() || !batch || batch>16 || !input_width || input_width%256)
+        throw std::invalid_argument("invalid batched INT8 matvec dimensions");
+    const size_t scale_stride=input_width/32, sum_stride=input_width/16;
+    if(quantized.size()<batch*input_width || scales.size()<batch*scale_stride ||
+       (!sum16.empty() && sum16.size()<batch*sum_stride))
+        throw std::invalid_argument("batched INT8 activation shape mismatch");
+    std::vector<size_t> ends; ends.reserve(tasks.size());
+    size_t total_rows=0;
+    for(const auto& task:tasks) {
+        if(!task.weight || task.weight->shape.size()!=2 || size_t(task.weight->shape[0])!=input_width ||
+           (task.weight->type!=12 && task.weight->type!=14) ||
+           task.output.size()!=batch*size_t(task.weight->shape[1]))
+            throw std::invalid_argument("batched INT8 projection shape mismatch");
+        total_rows+=size_t(task.weight->shape[1]); ends.push_back(total_rows);
+    }
+    pool.parallel_for(total_rows,[&](size_t begin,size_t end) {
+        std::array<float,16> values{};
+        for(size_t index=begin;index<end;++index) {
+            const auto it=std::upper_bound(ends.begin(),ends.end(),index);
+            const size_t ti=size_t(it-ends.begin());
+            const size_t row=index-(ti?ends[ti-1]:0);
+            const auto& task=tasks[ti];
+            dot_row_int8_batch(*task.weight,row,batch,input_width,quantized.data(),
+                               scales.data(),sum16.empty()?nullptr:sum16.data(),values.data());
+            const size_t rows=size_t(task.weight->shape[1]);
+            for(size_t b=0;b<batch;++b)task.output[b*rows+row]=values[b];
+        }
+    });
+}template<size_t Rows>
 void compute_int8_row_tile(const MatVecOutput& task, size_t first_row,
                            const int8_t* quantized, const float* scales,
                            const int32_t* sums, size_t count) {

@@ -3,6 +3,7 @@
 #include "ainfer/kernels.h"
 #include <filesystem>
 #include <fstream>
+#include <span>
 namespace ainfer {
 class Explain;
 class Profile;
@@ -28,6 +29,8 @@ public:
     void set_explain(Explain* explanation) { explain_ = explanation; }
     // Every token updates all logical-layer caches. Only the last prompt token needs logits.
     const std::vector<float>& forward(int token, bool compute_logits = true);
+    bool supports_batched_prefill() const;
+    const std::vector<float>& forward_batch(std::span<const int> tokens);
 private:
     struct Layer {
         const Tensor *q, *k, *v, *o, *gate, *up, *down;

@@ -34,7 +34,7 @@ struct Options {
     size_t context=512, threads=8, max_tokens=64, int8_rows_per_tile=2;
     double temperature=0;
     uint32_t seed=42;
-    bool inspect=false, tokenize=false, raw=false, thinking=false, show_special=false, int8_matvec=false;
+    bool inspect=false, tokenize=false, raw=false, thinking=false, show_special=false, int8_matvec=false, no_batched_prefill=false;
 };
 void help() {
     std::cout<<R"(Ainfer: standalone C++20 Nanbeige CPU inference
@@ -58,6 +58,7 @@ Usage: ainfer [options]
   --explain-position N  Expand only this absolute token position (0-based)
   --profile PREFIX   Memory/time/I/O report: PREFIX.md / .steps.csv / .summary.csv
   --int8-matvec      Experimental INT8 activation / integer dot path
+  --no-batched-prefill  Disable batched INT8 prompt path (benchmark/reference)
   --int8-rows-per-tile N  INT8 fused row tile: 2 or 4 (default: 2)
   --help             Show this help
 )";
@@ -94,6 +95,7 @@ Options parse(int argc,char** argv) {
         else if (key=="--tokenize") o.tokenize=true;
         else if (key=="--raw") o.raw=true;
         else if (key=="--int8-matvec") o.int8_matvec=true;
+        else if (key=="--no-batched-prefill") o.no_batched_prefill=true;
         else if (key=="--thinking") o.thinking=true;
         else if (key=="--show-special") o.show_special=true;
         else if (key=="--help" || key=="-h") { help(); std::exit(0); }
@@ -199,7 +201,12 @@ int run(int argc,char** argv) {
     std::cerr<<"Loaded in "<<seconds(start)<<" s; KV="<<model.kv_bytes()/1048576.0<<" MiB; threads="<<o.threads<<"\n";
     auto prefill=Clock::now();
     const std::vector<float>* logits=nullptr;
-    for (size_t i=0;i<tokens.size();++i) {
+    const bool use_batched_prefill=o.int8_matvec && !o.no_batched_prefill && profile==nullptr && explain==nullptr && o.trace.empty()
+        && tokens.size()<=256 && model.supports_batched_prefill();
+    if(use_batched_prefill) {
+        stage("forward_batch",int64_t(model.position()),{},[&]{logits=&model.forward_batch(tokens);});
+        std::cerr<<"\rPrefill "<<tokens.size()<<'/'<<tokens.size()<<" (batched INT8)"<<std::flush;
+    } else for (size_t i=0;i<tokens.size();++i) {
         if(explain)explain->stream()<<"\nPHASE PREFILL input_index="<<i<<'\n';
         stage("forward",int64_t(model.position()),{},[&]{logits=&model.forward(tokens[i],i+1==tokens.size());});
         std::cerr<<"\rPrefill "<<i+1<<'/'<<tokens.size()<<std::flush;

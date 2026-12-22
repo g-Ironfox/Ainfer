@@ -41,7 +41,7 @@ forward:
 | `PREFIX.steps.csv` | 每个算子和外层阶段的时间、内存、缺页、进程 I/O、估算载荷 |
 | `PREFIX.summary.csv` | 按 phase / scope / operation 聚合的次数、总/平均耗时、载荷和 I/O |
 
-**不要相加 stage 和 operator**：forward stage 包含内部算子及测量开销。看端到端时选 stage；找热点时只选 operator。启动阶段与 decode/prefill 分开。Windows CPU 时间累加各线程，允许大于墙钟时间；很短的算子可能因计数粒度显示为 0。
+**不要相加 stage 和 operator**：forward stage 包含内部算子及测量开销。看端到端时选 stage；找热点时只选 operator。启动阶段与 decode/prefill 分开。Windows CPU 时间累加各线程，允许大于墙钟时间；很短的算子可能因计数粒度显示为 0。steps/summary 另有 `process_cpu_cycles`，由 Windows 进程周期计数取得；它是进程消耗的 CPU 周期，不是 retired instructions、reference cycles、cache misses 或 DRAM 带宽计数。
 
 ## 内存字段
 

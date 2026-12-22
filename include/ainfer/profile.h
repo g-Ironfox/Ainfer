@@ -11,10 +11,10 @@ struct Traffic {
     uint64_t read=0, write=0, weight=0, scratch=0;
 };
 struct ProcessSnapshot {
-    bool memory_valid=false,io_valid=false,cpu_valid=false;
+    bool memory_valid=false,io_valid=false,cpu_valid=false,cycles_valid=false;
     uint64_t working_set=0,private_commit=0,peak_working_set=0,faults=0;
     uint64_t read_bytes=0,write_bytes=0,other_bytes=0,read_ops=0,write_ops=0,other_ops=0;
-    double cpu_ms=0;
+    double cpu_ms=0;uint64_t cpu_cycles=0;
 };
 ProcessSnapshot process_snapshot();
 class Profile {

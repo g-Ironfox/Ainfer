@@ -243,4 +243,91 @@ float dot_row_int8(const Tensor& t,size_t row,const int8_t* xq,const float* xs,c
     return total0 + total1;
 }
 
-} // namespace ainfer
+void dot_row_int8_batch(const Tensor& t, size_t row, size_t batch,
+                       size_t input_width, const int8_t* xq,
+                       const float* xs, const int32_t* sum16, float* output) {
+    constexpr size_t max_batch=16;
+    if(!batch || batch>max_batch) throw std::invalid_argument("INT8 batch tile must be 1..16");
+    if(t.shape.size()!=2 || size_t(t.shape[0])!=input_width || input_width%256 ||
+       (t.type!=12 && t.type!=14)) throw std::invalid_argument("batched INT8 dot shape mismatch");
+    const size_t rows=t.elements()/input_width;
+    if(row>=rows) throw std::out_of_range("tensor row");
+    const size_t scale_stride=input_width/32, sum_stride=input_width/16;
+    const size_t row_bytes=t.row_bytes(), blocks=input_width/256;
+    const uint8_t* weight=t.data+row*row_bytes;
+    float total0[max_batch]{},total1[max_batch]{};
+    for(size_t block=0;block<blocks;++block) {
+        const uint8_t* p=weight+block*type_bytes(t.type);
+        if(t.type==12) {
+            const float d=fp16_to_float(u16(p)),m=fp16_to_float(u16(p+2));
+            const uint8_t* sc=p+4; const uint8_t* qs=p+16;
+            for(int g=0;g<8;++g) {
+                int scale,minimum;
+                if(g<4){scale=sc[g]&63;minimum=sc[g+4]&63;}
+                else{scale=(sc[g+4]&15)|((sc[g-4]>>6)<<4);minimum=(sc[g+4]>>4)|((sc[g]>>6)<<4);}
+                const uint8_t* packed=qs+(g/2)*32;
+#if defined(__AVX2__)
+                const auto bytes=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(packed));
+                const auto mask=_mm256_set1_epi8(0x0f);
+                const auto lo=_mm256_and_si256(bytes,mask);
+                const auto hi=_mm256_and_si256(_mm256_srli_epi16(_mm256_and_si256(bytes,_mm256_set1_epi16(static_cast<int16_t>(0xF0F0))),4),mask);
+                const auto wq=(g%2)==0?lo:hi;
+#else
+                uint8_t wq[32]; const int shift=(g%2)*4;
+                for(int j=0;j<32;++j)wq[j]=(packed[j]>>shift)&15;
+#endif
+                for(size_t b=0;b<batch;++b) {
+                    const int8_t* xb=xq+b*input_width+block*256+g*32;
+                    const float sb=xs[b*scale_stride+block*8+size_t(g)];
+                    const size_t si=b*sum_stride+block*16+size_t(g)*2;
+                    const int32_t sumx=sum16?sum16[si]+sum16[si+1]:sum_i8_32(xb);
+                    int32_t dot=0;
+#if defined(__AVX2__)
+                    dot=dot_u8_i8_32_vec(wq,_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb)));
+#else
+                    dot=dot_u8_i8_32(wq,xb);
+#endif
+                    const float term=(d*float(scale)*float(dot)-m*float(minimum)*float(sumx))*sb;
+                    if(g&1)total1[b]+=term;else total0[b]+=term;
+                }
+            }
+        } else {
+            const float d=fp16_to_float(u16(p+208));
+            for(int half=0;half<2;++half)for(int g=0;g<4;++g)for(int half16=0;half16<2;++half16) {
+                int8_t sc0,sc1;
+                std::memcpy(&sc0,p+192+half*8+g*2,1); std::memcpy(&sc1,p+193+half*8+g*2,1);
+                const int8_t scale=half16?sc1:sc0;
+                const uint8_t* low=p+half*64; const uint8_t* high=p+128+half*32;
+                const int start=half*128+g*32+half16*16;
+#if defined(__AVX2__)
+                const auto lowv=_mm_loadu_si128(reinterpret_cast<const __m128i*>(low+(g%2)*32+half16*16));
+                const auto highv=_mm_loadu_si128(reinterpret_cast<const __m128i*>(high+half16*16));
+                const int low_shift=(g/2)*4;
+                const auto low4=low_shift==0?_mm_and_si128(lowv,_mm_set1_epi8(0x0f)):
+                    _mm_and_si128(_mm_srli_epi16(_mm_and_si128(lowv,_mm_set1_epi16(static_cast<int16_t>(0xF0F0))),4),_mm_set1_epi8(0x0f));
+                const int high_shift=g*2,high_mask=0x0303<<high_shift;
+                const auto high2=_mm_and_si128(_mm_srli_epi16(_mm_and_si128(highv,_mm_set1_epi16(static_cast<int16_t>(high_mask))),high_shift),_mm_set1_epi8(0x03));
+                const auto wq=_mm_or_si128(low4,_mm_and_si128(_mm_slli_epi16(high2,4),_mm_set1_epi16(static_cast<int16_t>(0xF0FF))));
+#else
+                uint8_t wq[16]; const int low_shift=(g/2)*4;
+                for(int j=0;j<16;++j){const int idx=half16*16+j;const int lo=(low[(g%2)*32+idx]>>low_shift)&15;const int hi=(high[idx]>>(g*2))&3;wq[j]=uint8_t(lo|(hi<<4));}
+#endif
+                for(size_t b=0;b<batch;++b) {
+                    const int8_t* xb=xq+b*input_width+block*256+start;
+                    const float sb=xs[b*scale_stride+block*8+size_t(start)/32];
+                    const size_t si=b*sum_stride+block*16+size_t(start)/16;
+                    const int32_t sumx=sum16?sum16[si]:sum_i8_16(xb);
+                    int32_t dot=0;
+#if defined(__AVX2__)
+                    dot=dot_u8_i8_16_vec(wq,_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb)));
+#else
+                    for(int j=0;j<16;++j)dot+=int32_t(wq[j])*int32_t(xb[j]);
+#endif
+                    const float term=d*float(scale)*(float(dot)-32.0f*float(sumx))*sb;
+                    if(half16&1)total1[b]+=term;else total0[b]+=term;
+                }
+            }
+        }
+    }
+    for(size_t b=0;b<batch;++b)output[b]=total0[b]+total1[b];
+}} // namespace ainfer

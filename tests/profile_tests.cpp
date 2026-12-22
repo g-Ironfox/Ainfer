@@ -39,7 +39,7 @@ int main(int argc,char** argv){
         require(text.find("head0 softmax probabilities")!=std::string::npos,"attention details missing");
         auto snapshot=process_snapshot();
 #ifdef _WIN32
-        require(snapshot.memory_valid&&snapshot.io_valid&&snapshot.cpu_valid,"Windows telemetry unavailable");
+        require(snapshot.memory_valid&&snapshot.io_valid&&snapshot.cpu_valid&&snapshot.cycles_valid,"Windows telemetry unavailable");
         require(snapshot.working_set>0&&snapshot.private_commit>0,"Windows memory counters invalid");
 #endif
         std::cout<<"Profile/explain parity and telemetry tests passed\n";return 0;

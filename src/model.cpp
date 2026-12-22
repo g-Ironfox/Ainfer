@@ -3,6 +3,7 @@
 #include "ainfer/explain.h"
 #include "ainfer/profile.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iomanip>
 #include <stdexcept>
@@ -85,7 +86,123 @@ void Model::set_profile(Profile* profile) {
     profile_->memory("copied norm weights",norms,"从映射复制到堆上的归一化权重");
     profile_->note("每步 profile 包含 OS 查询开销；比较优化时保持相同采样设置，并另外用关闭 profile 的运行检查整体速度。");
 }
-// This is the actual production forward path. Explanation observes the same kernels.
+bool Model::supports_batched_prefill() const {
+    if(!int8_matvec_) return false;
+    for(const auto& l:layers_) for(const Tensor* t:{l.q,l.k,l.v,l.o,l.gate,l.up,l.down})
+        if(!t || (t->type!=12 && t->type!=14)) return false;
+    return true;
+}
+const std::vector<float>& Model::forward_batch(std::span<const int> tokens) {
+    constexpr size_t tile=16;
+    if(tokens.empty() || tokens.size()>context_-position_)
+        throw std::out_of_range("batched prefill exceeds context");
+    if(!supports_batched_prefill() || profile_ || explain_ || trace_.is_open())
+        throw std::logic_error("batched prefill requires INT8 MatVec without diagnostics");
+    for(int token:tokens) if(token<0 || size_t(token)>=cfg_.vocab) throw std::out_of_range("input token");
+
+    const size_t batch_total=tokens.size(), h=cfg_.hidden, qwidth=cfg_.heads*cfg_.head_dim;
+    const size_t kv_width=cfg_.kv_heads*cfg_.head_dim, ff=cfg_.intermediate;
+    const size_t max_batch=std::min(tile,batch_total), max_width=std::max({h,qwidth,kv_width,ff});
+    std::vector<float> states(batch_total*h), next_states(batch_total*h);
+    std::vector<float> normalized(max_batch*h), q(max_batch*qwidth), k(max_batch*kv_width), v(max_batch*kv_width);
+    std::vector<float> attn(max_batch*qwidth), projected_out(max_batch*h);
+    std::vector<float> gate(max_batch*ff), up(max_batch*ff);
+    std::vector<int8_t> quantized(max_batch*max_width);
+    std::vector<float> scales(max_batch*((max_width+31)/32));
+    std::vector<int32_t> sums(max_batch*((max_width+15)/16));
+    for(size_t b=0;b<batch_total;++b)
+        dequantize_row(*embedding_,size_t(tokens[b]),states.data()+b*h);
+
+    auto quantize_batch=[&](std::span<const float> input,size_t width,size_t batch) {
+        const size_t scale_stride=width/32, sum_stride=width/16;
+        for(size_t b=0;b<batch;++b)
+            quantize_int8(input.subspan(b*width,width),
+                std::span<int8_t>(quantized.data()+b*width,width),
+                std::span<float>(scales.data()+b*scale_stride,scale_stride),
+                std::span<int32_t>(sums.data()+b*sum_stride,sum_stride));
+    };
+    auto project_batch=[&](std::span<const BatchMatVecOutput> tasks,
+                           std::span<const float> input,size_t width,size_t batch) {
+        quantize_batch(input,width,batch);
+        matmul_int8_quantized_batch_fused(tasks,batch,width,
+            std::span<const int8_t>(quantized.data(),batch*width),
+            std::span<const float>(scales.data(),batch*(width/32)),
+            std::span<const int32_t>(sums.data(),batch*(width/16)),pool_);
+    };
+    for(size_t loop=0;loop<cfg_.loops;++loop) {
+        for(size_t li=0;li<cfg_.layers;++li) {
+            const auto& layer=layers_[li];
+            const size_t logical=loop*cfg_.layers+li;
+            auto& cache=caches_[logical];
+            for(size_t first=0;first<batch_total;first+=tile) {
+                const size_t count=std::min(tile,batch_total-first);
+                const size_t abs_first=position_+first;
+                auto state_in=std::span<const float>(states.data()+first*h,count*h);
+                auto norm_out=std::span<float>(normalized.data(),count*h);
+                for(size_t b=0;b<count;++b)
+                    rms_norm(state_in.subspan(b*h,h),layer.attn_norm,cfg_.eps,norm_out.subspan(b*h,h));
+                std::array<BatchMatVecOutput,3> qkv_tasks{{
+                    {layer.q,std::span<float>(q.data(),count*qwidth)},
+                    {layer.k,std::span<float>(k.data(),count*kv_width)},
+                    {layer.v,std::span<float>(v.data(),count*kv_width)}}};
+                project_batch(qkv_tasks,norm_out,h,count);
+                for(size_t b=0;b<count;++b) {
+                    rope(std::span<float>(q.data()+b*qwidth,qwidth),cfg_.heads,cfg_.head_dim,cfg_.rope_dim,abs_first+b,cfg_.rope_base);
+                    rope(std::span<float>(k.data()+b*kv_width,kv_width),cfg_.kv_heads,cfg_.head_dim,cfg_.rope_dim,abs_first+b,cfg_.rope_base);
+                    std::copy_n(k.data()+b*kv_width,kv_width,cache.keys.data()+(abs_first+b)*kv_width);
+                    std::copy_n(v.data()+b*kv_width,kv_width,cache.values.data()+(abs_first+b)*kv_width);
+                }
+                for(size_t b=0;b<count;++b) {
+                    const size_t live=(abs_first+b+1)*kv_width;
+                    attention(std::span<const float>(q.data()+b*qwidth,qwidth),
+                        std::span<const float>(cache.keys.data(),live),
+                        std::span<const float>(cache.values.data(),live),cfg_.heads,cfg_.kv_heads,
+                        cfg_.head_dim,abs_first+b+1,
+                        std::span<float>(attn.data()+b*qwidth,qwidth),pool_);
+                }
+                std::array<BatchMatVecOutput,1> o_task{{
+                    {layer.o,std::span<float>(projected_out.data(),count*h)}}};
+                project_batch(o_task,std::span<const float>(attn.data(),count*qwidth),qwidth,count);
+                auto state_out=std::span<float>(next_states.data()+first*h,count*h);
+                for(size_t i=0;i<count*h;++i) state_out[i]=state_in[i]+projected_out[i];
+                for(size_t b=0;b<count;++b)
+                    rms_norm(state_out.subspan(b*h,h),layer.ffn_norm,cfg_.eps,norm_out.subspan(b*h,h));
+                std::array<BatchMatVecOutput,2> gu_tasks{{
+                    {layer.gate,std::span<float>(gate.data(),count*ff)},
+                    {layer.up,std::span<float>(up.data(),count*ff)}}};
+                project_batch(gu_tasks,norm_out, h,count);
+                for(size_t i=0;i<count*ff;++i) gate[i]=gate[i]/(1.0f+std::exp(-gate[i]))*up[i];
+                std::array<BatchMatVecOutput,1> down_task{{
+                    {layer.down,std::span<float>(projected_out.data(),count*h)}}};
+                project_batch(down_task,std::span<const float>(gate.data(),count*ff),ff,count);
+                for(size_t i=0;i<count*h;++i) state_out[i]+=projected_out[i];
+            }
+            states.swap(next_states);
+        }
+        if(loop+1<cfg_.loops && !cfg_.skip_loop_norm) {
+            for(size_t b=0;b<batch_total;++b)
+                rms_norm(std::span<const float>(states.data()+b*h,h),output_norm_,cfg_.eps,
+                         std::span<float>(next_states.data()+b*h,h));
+            states.swap(next_states);
+        }
+    }
+    const float* final_state=states.data()+(batch_total-1)*h;
+    rms_norm(std::span<const float>(final_state,h),output_norm_,cfg_.eps,norm_);
+    if(output_->type==12 || output_->type==14) {
+        const size_t blocks=h/32, sums16=h/16;
+        quantize_int8(std::span<const float>(norm_.data(),h),
+            std::span<int8_t>(int8_quant_.data(),h),
+            std::span<float>(int8_scales_.data(),blocks),
+            std::span<int32_t>(int8_sum16_.data(),sums16));
+        matvec_int8_quantized(*output_,std::span<const int8_t>(int8_quant_.data(),h),
+            std::span<const float>(int8_scales_.data(),blocks),
+            std::span<const int32_t>(int8_sum16_.data(),sums16),logits_,pool_);
+    } else matvec(*output_,norm_,logits_,pool_);
+    for(float value:logits_) if(!std::isfinite(value)) throw std::runtime_error("non-finite logits");
+    position_+=batch_total;
+    int8_cache_valid_=false;
+    return logits_;
+}// This is the actual production forward path. Explanation observes the same kernels.
 const std::vector<float>& Model::forward(int token,bool compute_logits) {
     if (token<0 || size_t(token)>=cfg_.vocab) throw std::out_of_range("input token");
     if (position_>=context_) throw std::out_of_range("context exhausted");
