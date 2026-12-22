@@ -31,7 +31,7 @@ struct Options {
     std::optional<size_t> explain_position;
     std::filesystem::path model="Nanbeige4.3-3B-Uncensored-Q4_K_M.gguf", trace, prompt_file;
     std::string prompt="Hello!";
-    size_t context=512, threads=8, max_tokens=64;
+    size_t context=512, threads=8, max_tokens=64, int8_rows_per_tile=2;
     double temperature=0;
     uint32_t seed=42;
     bool inspect=false, tokenize=false, raw=false, thinking=false, show_special=false, int8_matvec=false;
@@ -58,6 +58,7 @@ Usage: ainfer [options]
   --explain-position N  Expand only this absolute token position (0-based)
   --profile PREFIX   Memory/time/I/O report: PREFIX.md / .steps.csv / .summary.csv
   --int8-matvec      Experimental INT8 activation / integer dot path
+  --int8-rows-per-tile N  INT8 fused row tile: 2 or 4 (default: 2)
   --help             Show this help
 )";
 }
@@ -85,6 +86,7 @@ Options parse(int argc,char** argv) {
         else if (key=="--explain-position") o.explain_position=integer(value(),key,0,32767);
         else if (key=="--ctx") o.context=integer(value(),key,1,32768);
         else if (key=="--threads") o.threads=integer(value(),key,1,256);
+        else if (key=="--int8-rows-per-tile") { o.int8_rows_per_tile=integer(value(),key,2,4); if (o.int8_rows_per_tile!=2 && o.int8_rows_per_tile!=4) throw std::invalid_argument("--int8-rows-per-tile must be 2 or 4"); }
         else if (key=="--max-tokens") o.max_tokens=integer(value(),key,1,32768);
         else if (key=="--seed") o.seed=uint32_t(integer(value(),key,0,UINT32_MAX));
         else if (key=="--temperature") { auto s=value(); size_t used=0; o.temperature=std::stod(s,&used); if (used!=s.size() || !std::isfinite(o.temperature) || o.temperature<0 || o.temperature>100) throw std::invalid_argument("invalid temperature"); }
@@ -185,8 +187,9 @@ int run(int argc,char** argv) {
     Model& model=*model_owner;
     model.set_profile(profile.get());
     model.set_int8_matvec(o.int8_matvec);
+    model.set_int8_rows_per_tile(o.int8_rows_per_tile);
     if(profile) {
-        profile->note(std::string("matvec_path=")+(o.int8_matvec?"experimental-int8":"fp32-reference"));
+        profile->note(std::string("matvec_path=")+(o.int8_matvec?"experimental-int8":"fp32-reference")+" int8_rows_per_tile="+std::to_string(o.int8_rows_per_tile));
         profile->note("model="+o.model.filename().string()+" context="+std::to_string(o.context)+" threads="+std::to_string(o.threads)+" prompt_tokens="+std::to_string(tokens.size())+" max_tokens="+std::to_string(o.max_tokens));
         profile->note("OS cache state was not flushed; this run is not a guaranteed cold-disk benchmark.");
         if(explain || !o.trace.empty())profile->note("explain/trace is also enabled; its output and diagnostic accesses can contaminate timings and I/O.");

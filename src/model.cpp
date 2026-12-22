@@ -144,7 +144,7 @@ const std::vector<float>& Model::forward(int token,bool compute_logits) {
             }
             matvec_int8_quantized_fused(tasks,std::span<const int8_t>(int8_quant_.data(),input.size()),
                 std::span<const float>(int8_scales_.data(),(input.size()+31)/32),
-                std::span<const int32_t>(int8_sum16_.data(),(input.size()+15)/16),pool_);
+                std::span<const int32_t>(int8_sum16_.data(),(input.size()+15)/16),pool_,int8_rows_per_tile_);
         },Traffic{read,write,weights,scratch});
     };
     if(log)log->stream()<<"  embedding tensor="<<embedding_->name<<" token_row="<<token<<" type="<<type_name(embedding_->type)

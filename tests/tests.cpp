@@ -75,6 +75,48 @@ void test_quant() {
     for (size_t b=0;b<input_q.size();b+=16)
         for (size_t j=0;j<16;++j) sum16[b/16] += input_q[b+j];
     close(dot_row_int8(t,0,input_q.data(),input_scale.data(),sum16.data()),float(q6_ref),2e-3f);
+
+    // Exercise fused 2-/4-row tiles, including non-multiple tails and
+    // different projection row counts (as in QKV / Gate-Up scheduling).
+    ThreadPool pool(3);
+    auto check_fused_tiles = [&](const Tensor& one_row, size_t row_bytes,
+                                 const std::array<int8_t,256>& xq,
+                                 const std::array<float,8>& xs,
+                                 const std::array<int32_t,16>& sx) {
+        std::vector<uint8_t> packed(row_bytes * 5);
+        for (size_t r=0;r<5;++r) std::memcpy(packed.data()+r*row_bytes,one_row.data,row_bytes);
+        Tensor five_rows=one_row;
+        five_rows.shape[1]=5; five_rows.bytes=packed.size(); five_rows.data=packed.data();
+        std::vector<uint8_t> packed2(row_bytes * 3);
+        for (size_t r=0;r<3;++r) std::memcpy(packed2.data()+r*row_bytes,one_row.data,row_bytes);
+        Tensor three_rows=one_row;
+        three_rows.name="three_rows"; three_rows.shape[1]=3;
+        three_rows.bytes=packed2.size(); three_rows.data=packed2.data();
+        std::array<float,5> expected5{};
+        std::array<float,3> expected3{};
+        for (size_t r=0;r<expected5.size();++r)
+            expected5[r]=dot_row_int8(five_rows,r,xq.data(),xs.data(),sx.data());
+        for (size_t r=0;r<expected3.size();++r)
+            expected3[r]=dot_row_int8(three_rows,r,xq.data(),xs.data(),sx.data());
+        for (size_t tile : {size_t(2),size_t(4)}) {
+            std::array<float,5> out5{}; std::array<float,3> out3{};
+            std::array<MatVecOutput,2> tasks{{{&five_rows,out5},{&three_rows,out3}}};
+            matvec_int8_quantized_fused(tasks,xq,xs,sx,pool,tile);
+            for (size_t r=0;r<out5.size();++r) close(out5[r],expected5[r],2e-3f);
+            for (size_t r=0;r<out3.size();++r) close(out3[r],expected3[r],2e-3f);
+        }
+        std::array<float,5> out{};
+        std::array<MatVecOutput,1> task{{{&five_rows,out}}};
+        bool threw=false;
+        try { matvec_int8_quantized_fused(task,xq,xs,sx,pool,3); }
+        catch (const std::invalid_argument&) { threw=true; }
+        require(threw,"fused INT8 matvec rejects unsupported tile size");
+    };
+    // Use the matching precomputed sums for each activation quantization.
+    check_fused_tiles(Tensor{"q4_rows",{256,1},12,0,144,q4.data()},144,
+                      q4_input_q,q4_input_scale,q4_sum16);
+    check_fused_tiles(Tensor{"q6_rows",{256,1},14,0,210,q6.data()},210,
+                      input_q,input_scale,sum16);
 }
 void test_kernels() {
     ThreadPool pool(4);

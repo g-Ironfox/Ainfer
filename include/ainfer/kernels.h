@@ -37,7 +37,7 @@ void matvec_int8_quantized(const Tensor& weight, std::span<const int8_t> quantiz
                            std::span<const int32_t> sum16, std::span<float> output, ThreadPool& pool);
 void matvec_int8_quantized_fused(std::span<const MatVecOutput> tasks,
                                   std::span<const int8_t> quantized, std::span<const float> scales,
-                                  std::span<const int32_t> sum16, ThreadPool& pool);
+                                  std::span<const int32_t> sum16, ThreadPool& pool, size_t rows_per_tile = 2);
 inline void matvec_int8_quantized(const Tensor& weight, std::span<const int8_t> quantized,
                                   std::span<const float> scales, std::span<float> output, ThreadPool& pool) {
     matvec_int8_quantized(weight, quantized, scales, {}, output, pool);

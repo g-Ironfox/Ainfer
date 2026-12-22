@@ -85,30 +85,46 @@ void matvec_int8_quantized(const Tensor& w,std::span<const int8_t> quantized,std
     if(!sum16.empty() && sum16.size() < quantized.size()/16) throw std::invalid_argument("INT8 activation sum shape mismatch");
     pool.parallel_for(output.size(),[&](size_t b,size_t e){for(size_t r=b;r<e;++r)output[r]=dot_row_int8(w,r,quantized.data(),scales.data(),sum16.empty()?nullptr:sum16.data());});
 }
+template<size_t Rows>
+void compute_int8_row_tile(const MatVecOutput& task, size_t first_row,
+                           const int8_t* quantized, const float* scales,
+                           const int32_t* sums, size_t count) {
+    // Group rows for scheduling while preserving sequential packed-weight reads.
+    for(size_t lane=0;lane<Rows && lane<count;++lane)
+        task.output[first_row+lane]=dot_row_int8(*task.weight,first_row+lane,
+                                                quantized,scales,sums);
+}
 void matvec_int8_quantized_fused(std::span<const MatVecOutput> tasks,
                                   std::span<const int8_t> quantized, std::span<const float> scales,
-                                  std::span<const int32_t> sum16, ThreadPool& pool) {
+                                  std::span<const int32_t> sum16, ThreadPool& pool,
+                                  size_t rows_per_tile) {
     if (tasks.empty()) throw std::invalid_argument("fused INT8 matvec requires at least one task");
+    if (rows_per_tile != 2 && rows_per_tile != 4)
+        throw std::invalid_argument("INT8 rows_per_tile must be 2 or 4");
     if (quantized.empty() || quantized.size()%32 || scales.size() < quantized.size()/32 ||
         (!sum16.empty() && sum16.size() < quantized.size()/16))
         throw std::invalid_argument("fused INT8 activation shape mismatch");
     std::vector<size_t> ends; ends.reserve(tasks.size());
-    size_t total_rows = 0;
+    size_t total_tiles = 0;
     for (const auto& task : tasks) {
         if (!task.weight || task.weight->shape.size()!=2 || task.weight->shape[0]!=quantized.size() ||
             task.weight->shape[1]!=task.output.size() || (task.weight->type!=12 && task.weight->type!=14))
             throw std::invalid_argument("fused INT8 matvec shape mismatch");
-        total_rows += task.output.size(); ends.push_back(total_rows);
+        total_tiles += (task.output.size()+rows_per_tile-1)/rows_per_tile;
+        ends.push_back(total_tiles);
     }
     const int32_t* sums = sum16.empty() ? nullptr : sum16.data();
-    pool.parallel_for(total_rows, [&](size_t b, size_t e) {
-        for (size_t index=b; index<e; ++index) {
-            const auto it = std::upper_bound(ends.begin(), ends.end(), index);
+    pool.parallel_for(total_tiles, [&](size_t b, size_t e) {
+        for (size_t tile=b; tile<e; ++tile) {
+            const auto it = std::upper_bound(ends.begin(), ends.end(), tile);
             const size_t ti = size_t(it - ends.begin());
-            const size_t begin = ti ? ends[ti-1] : 0;
-            const auto& task = tasks[ti];
-            const size_t row = index-begin;
-            task.output[row] = dot_row_int8(*task.weight, row, quantized.data(), scales.data(), sums);
+            const size_t first_tile = ti ? ends[ti-1] : 0;
+            const size_t row = (tile-first_tile)*rows_per_tile;
+            const size_t count = std::min(rows_per_tile, tasks[ti].output.size()-row);
+            if (rows_per_tile == 4)
+                compute_int8_row_tile<4>(tasks[ti],row,quantized.data(),scales.data(),sums,count);
+            else
+                compute_int8_row_tile<2>(tasks[ti],row,quantized.data(),scales.data(),sums,count);
         }
     });
 }

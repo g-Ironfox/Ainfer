@@ -24,6 +24,7 @@ public:
     void reset();
     void set_profile(Profile* profile);
     void set_int8_matvec(bool enabled) { int8_matvec_ = enabled; }
+    void set_int8_rows_per_tile(size_t rows) { if (rows != 2 && rows != 4) throw std::invalid_argument("INT8 rows per tile must be 2 or 4"); int8_rows_per_tile_ = rows; }
     void set_explain(Explain* explanation) { explain_ = explanation; }
     // Every token updates all logical-layer caches. Only the last prompt token needs logits.
     const std::vector<float>& forward(int token, bool compute_logits = true);
@@ -53,6 +54,7 @@ private:
     std::ofstream trace_;
     Profile* profile_ = nullptr;
     bool int8_matvec_ = false;
+    size_t int8_rows_per_tile_ = 2;
     Explain* explain_ = nullptr; // Caller owns the logger; arithmetic stays identical.
 };
 } // namespace ainfer
