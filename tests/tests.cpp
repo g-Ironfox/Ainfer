@@ -55,6 +55,12 @@ void test_quant() {
     t.type=14;t.data=q6.data();t.bytes=210;
     ref=0;for (size_t i=0;i<256;++i) ref+=double(expected[i])*input[i];
     close(dot_row(t,0,input.data()),float(ref),1e-3f);
+    std::array<int8_t,256> input_q{}; std::array<float,8> input_scale{};
+    for (size_t i=0;i<input_q.size();++i) input_q[i]=int8_t(int(i*37%255)-127);
+    for (size_t i=0;i<input_scale.size();++i) input_scale[i]=0.003f+float(i)*0.0007f;
+    double q6_ref=0;
+    for (size_t i=0;i<256;++i) q6_ref+=double(expected[i])*double(input_q[i])*input_scale[i/32];
+    close(dot_row_int8(t,0,input_q.data(),input_scale.data()),float(q6_ref),2e-3f);
 }
 void test_kernels() {
     ThreadPool pool(4);

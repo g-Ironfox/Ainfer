@@ -50,6 +50,8 @@ Nanbeige4.3-3B-Uncensored-Q4_K_M.gguf
 
 这是速度实验选项，不默认开启。它会引入激活量化误差；当前实际模型首 token 的最大 logits 绝对误差约为 0.33，最终输出在短样本中与 FP32 路径一致；INT8 workspace 已在 Model 内复用，Q/K/V 和 gate/up 不重复量化同一输入。应以更长 prompt、不同任务和生成质量测试为准。详细口径见 [docs/int8-matvec.md](docs/int8-matvec.md)。
 
+要判断计算吞吐还是内存带宽，可运行 [tools/roofline-benchmark.ps1](tools/roofline-benchmark.ps1) 做 1/2/4/8/16 线程扩展性实验；本机结果见 [build/roofline-benchmark.md](build/roofline-benchmark.md)。
+
 ## 内存、时间和 I/O 诊断版
 
 已提供独立目标 `ainfer_profile`，运行时默认开启统计。推荐先用短输入：

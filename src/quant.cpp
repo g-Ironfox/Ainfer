@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#if defined(__AVX2__)
+#if defined(__AVX2__) || defined(__AVXVNNI__) || defined(__AVX512VNNI__)
 #include <immintrin.h>
 #endif
 #include <stdexcept>
@@ -109,33 +109,56 @@ float dot_row(const Tensor& t, size_t row, const float* x) {
 }
 
 namespace {
-int32_t dot_u8_i8_32(const uint8_t* a,const int8_t* b) {
+#if defined(__AVX2__)
+inline int32_t reduce_i32x8(__m256i v) {
+    alignas(32) int32_t lanes[8];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), v);
+    int32_t total = 0;
+    for (int32_t x : lanes) total += x;
+    return total;
+}
+inline int32_t dot_u8_i8_32_vec(__m256i a, __m256i b) {
 #if defined(__AVXVNNI__)
-    auto va=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a));
-    auto vb=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b));
-    auto sum=_mm256_dpbusd_epi32(_mm256_setzero_si256(),va,vb);
-    alignas(32) int32_t lanes[8];_mm256_store_si256(reinterpret_cast<__m256i*>(lanes),sum);
-    int32_t total=0;for(int i=0;i<8;++i)total+=lanes[i];return total;
-#elif defined(__AVX512VNNI__)
-    // A 32-element block is smaller than a 512-bit register; use the safe AVX2 path below.
-    auto va=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a));
-    auto vb=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b));
-    auto pairs=_mm256_maddubs_epi16(va,vb);
-    auto lanes=_mm256_madd_epi16(pairs,_mm256_set1_epi16(1));
-    alignas(32) int32_t sums[8];_mm256_store_si256(reinterpret_cast<__m256i*>(sums),lanes);
-    int32_t total=0;for(int32_t v:sums)total+=v;return total;
-#elif defined(__AVX2__)
-    auto va=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a));
-    auto vb=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b));
-    auto pairs=_mm256_maddubs_epi16(va,vb);
-    auto lanes=_mm256_madd_epi16(pairs,_mm256_set1_epi16(1));
-    alignas(32) int32_t sums[8];_mm256_store_si256(reinterpret_cast<__m256i*>(sums),lanes);
-    int32_t total=0;for(int32_t v:sums)total+=v;return total;
+    return reduce_i32x8(_mm256_dpbusd_epi32(_mm256_setzero_si256(), a, b));
 #else
-    int32_t total=0;for(int i=0;i<32;++i)total+=int32_t(a[i])*int32_t(b[i]);return total;
+    const auto alo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(a));
+    const auto ahi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(a, 1));
+    const auto blo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(b));
+    const auto bhi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(b, 1));
+    const auto plo = _mm256_mullo_epi16(alo, blo);
+    const auto phi = _mm256_mullo_epi16(ahi, bhi);
+    return reduce_i32x8(_mm256_add_epi32(
+        _mm256_madd_epi16(plo, _mm256_set1_epi16(1)),
+        _mm256_madd_epi16(phi, _mm256_set1_epi16(1))));
 #endif
 }
+inline int32_t dot_u8_i8_32(const uint8_t* a, const int8_t* b) {
+    return dot_u8_i8_32_vec(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a)),
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b)));
+}
+inline int32_t dot_u8_i8_16_vec(__m128i a, __m128i b) {
+#if defined(__AVXVNNI__)
+    alignas(16) int32_t lanes[4];
+    _mm_store_si128(reinterpret_cast<__m128i*>(lanes),
+                    _mm_dpbusd_epi32(_mm_setzero_si128(), a, b));
+#else
+    const auto au = _mm_cvtepu8_epi16(a);
+    const auto bs = _mm_cvtepi8_epi16(b);
+    const auto products = _mm_mullo_epi16(au, bs);
+    const auto values = _mm_madd_epi16(products, _mm_set1_epi16(1));
+    alignas(16) int32_t lanes[4];
+    _mm_store_si128(reinterpret_cast<__m128i*>(lanes), values);
+#endif
+    return lanes[0] + lanes[1] + lanes[2] + lanes[3];
+}
+#else
+int32_t dot_u8_i8_32(const uint8_t* a, const int8_t* b) {
+    int32_t total=0;for(int i=0;i<32;++i)total+=int32_t(a[i])*int32_t(b[i]);return total;
+}
+#endif
 int32_t sum_i8_32(const int8_t* x) {int32_t s=0;for(int i=0;i<32;++i)s+=x[i];return s;}
+int32_t sum_i8_16(const int8_t* x) {int32_t s=0;for(int i=0;i<16;++i)s+=x[i];return s;}
 }
 float dot_row_int8(const Tensor& t,size_t row,const int8_t* xq,const float* xs) {
     const size_t n=size_t(t.shape.at(0));if(row>=t.elements()/n)throw std::out_of_range("tensor row");
@@ -147,9 +170,21 @@ float dot_row_int8(const Tensor& t,size_t row,const int8_t* xq,const float* xs) 
             float d=fp16_to_float(u16(p)),m=fp16_to_float(u16(p+2));const uint8_t* sc=p+4;const uint8_t* qs=p+16;
             for(int g=0;g<8;++g) {
                 int scale,minimum;if(g<4){scale=sc[g]&63;minimum=sc[g+4]&63;}else{scale=(sc[g+4]&15)|((sc[g-4]>>6)<<4);minimum=(sc[g+4]>>4)|((sc[g]>>6)<<4);}
-                uint8_t unpacked[32];const uint8_t* packed=qs+(g/2)*32;int shift=(g%2)*4;
+                const uint8_t* packed=qs+(g/2)*32;
+                const int8_t* xg=xb+g*32;
+                int32_t dot, sumx=sum_i8_32(xg);
+#if defined(__AVX2__)
+                const auto bytes=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(packed));
+                const auto mask=_mm256_set1_epi8(0x0f);
+                const auto lo=_mm256_and_si256(bytes,mask);
+                const auto hi=_mm256_and_si256(_mm256_srli_epi16(_mm256_and_si256(bytes,_mm256_set1_epi16(static_cast<int16_t>(0xF0F0))),4),mask);
+                dot = dot_u8_i8_32_vec((g%2)==0 ? lo : hi,
+                                       _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xg)));
+#else
+                uint8_t unpacked[32];int shift=(g%2)*4;
                 for(int j=0;j<32;++j)unpacked[j]=(packed[j]>>shift)&15;
-                int32_t dot=dot_u8_i8_32(unpacked,xb+g*32),sumx=sum_i8_32(xb+g*32);
+                dot=dot_u8_i8_32(unpacked,xg);
+#endif
                 total+=(double(d*scale)*dot-double(m*minimum)*sumx)*sb[g];
             }
         } else {
@@ -157,10 +192,36 @@ float dot_row_int8(const Tensor& t,size_t row,const int8_t* xq,const float* xs) 
             for(int half=0;half<2;++half)for(int g=0;g<4;++g) {
                 int8_t sc0,sc1;std::memcpy(&sc0,p+192+half*8+g*2,1);std::memcpy(&sc1,p+193+half*8+g*2,1);
                 for(int half16=0;half16<2;++half16) {
-                    uint8_t uq[32]{};const uint8_t* low=p+half*64;const uint8_t* high=p+128+half*32;
+                    const uint8_t* low=p+half*64;const uint8_t* high=p+128+half*32;
                     int start=half*128+g*32+half16*16;int8_t scale=half16?sc1:sc0;
-                    for(int j=0;j<16;++j) {int idx=half16*16+j;int lo=(low[(g%2)*32+idx]>>((g/2)*4))&15;int hi=(high[idx]>>(g*2))&3;uq[j]=uint8_t(lo|(hi<<4));}
-                    int32_t dot=dot_u8_i8_32(uq,xb+start),sumx=0;for(int j=0;j<16;++j)sumx+=xb[start+j];
+                    const int8_t* x16=xb+start;
+                    int32_t dot;
+#if defined(__AVX2__)
+                    // Extract both bit fields within each byte. Pre-masking before word
+                    // shifts prevents AVX2's 16-bit shifts from leaking between bytes.
+                    const auto lowv=_mm_loadu_si128(reinterpret_cast<const __m128i*>(low+(g%2)*32+half16*16));
+                    const auto highv=_mm_loadu_si128(reinterpret_cast<const __m128i*>(high+half16*16));
+                    const int low_shift=(g/2)*4;
+                    const auto low4=low_shift==0
+                        ? _mm_and_si128(lowv,_mm_set1_epi8(0x0f))
+                        : _mm_and_si128(_mm_srli_epi16(_mm_and_si128(lowv,_mm_set1_epi16(static_cast<int16_t>(0xF0F0))),4),_mm_set1_epi8(0x0f));
+                    const int high_shift=g*2;
+                    const int high_mask=0x0303 << high_shift;
+                    const auto high2=_mm_and_si128(
+                        _mm_srli_epi16(_mm_and_si128(highv,_mm_set1_epi16(static_cast<int16_t>(high_mask))),high_shift),
+                        _mm_set1_epi8(0x03));
+                    const auto high_nibble=_mm_and_si128(_mm_slli_epi16(high2,4),_mm_set1_epi16(static_cast<int16_t>(0xF0FF)));
+                    const auto q=_mm_or_si128(low4,high_nibble);
+                    dot=dot_u8_i8_16_vec(q,_mm_loadu_si128(reinterpret_cast<const __m128i*>(x16)));
+#else
+                    for(int j=0;j<16;++j) {
+                        int idx=half16*16+j;
+                        int lo=(low[(g%2)*32+idx]>>low_shift)&15;
+                        int hi=(high[idx]>>(g*2))&3;
+                        dot+=int32_t(lo|(hi<<4))*int32_t(x16[j]);
+                    }
+#endif
+                    int32_t sumx=sum_i8_16(x16);
                     total+=double(d*scale)*(double(dot)-32.0*sumx)*sb[start/32];
                 }
             }
