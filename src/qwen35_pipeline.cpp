@@ -1,0 +1,262 @@
+#include "ainfer/qwen35_pipeline.h"
+#include "ainfer/quant.h"
+#include "ainfer/profile.h"
+#include "ainfer/explain.h"
+#include <algorithm>
+#include <cmath>
+#include <iomanip>
+#include <stdexcept>
+namespace ainfer {
+namespace {
+size_t read_dim(const Gguf& f,const std::string& key) {
+    auto v=f.get("qwen35."+key).unsigned_value();
+    if (!v || v>10000000) throw std::runtime_error("invalid Qwen3.5 dimension: "+key);
+    return size_t(v);
+}
+const Tensor* checked(const Gguf& f,const std::string& name,std::vector<uint64_t> shape) {
+    const auto& t=f.tensor(name);
+    if (t.shape!=shape) throw std::runtime_error("unexpected Qwen3.5 tensor shape: "+name);
+    return &t;
+}
+std::vector<float> norm_weight(const Gguf& f,const std::string& name,size_t n) {
+    const auto* t=checked(f,name,{n});
+    std::vector<float> result(n); dequantize_row(*t,0,result.data()); return result;
+}
+float sigmoid(float x) { return 1.0f/(1.0f+std::exp(-x)); }
+float silu(float x) { return x*sigmoid(x); }
+void rms(std::span<const float> x,std::span<const float> w,float eps,std::span<float> out) {
+    double sum=0; for(float a:x) sum+=double(a)*a;
+    const float scale=1.0f/std::sqrt(float(sum/double(x.size()))+eps);
+    for(size_t i=0;i<x.size();++i)out[i]=x[i]*scale*w[i];
+}
+void rotate_qwen(std::span<float> x,size_t heads,size_t dim,size_t rotary,size_t pos,double base) {
+    if(x.size()!=heads*dim || rotary>dim || rotary%2)throw std::invalid_argument("Qwen3.5 RoPE shape mismatch");
+    const size_t half=rotary/2;
+    for(size_t h=0;h<heads;++h)for(size_t i=0;i<half;++i) {
+        const double angle=double(pos)*std::pow(base,-double(i)/double(half));
+        const float c=float(std::cos(angle)),s=float(std::sin(angle));
+        const float a=x[h*dim+i],b=x[h*dim+i+half];
+        x[h*dim+i]=a*c-b*s; x[h*dim+i+half]=a*s+b*c;
+    }
+}
+void unit_norm(std::span<float> x,size_t heads,size_t width) {
+    for(size_t h=0;h<heads;++h) {
+        float* p=x.data()+h*width; double sum=0;
+        for(size_t i=0;i<width;++i)sum+=double(p[i])*p[i];
+        const float scale=1.0f/std::sqrt(float(sum)+1.0e-6f);
+        for(size_t i=0;i<width;++i)p[i]*=scale;
+    }
+}
+}
+Qwen35Config read_qwen35_config(const Gguf& f) {
+    if(f.get("general.architecture").text()!="qwen35")throw std::runtime_error("not a Qwen3.5 GGUF");
+    Qwen35Config c{};
+    c.hidden=read_dim(f,"embedding_length"); c.layers=read_dim(f,"block_count");
+    c.heads=read_dim(f,"attention.head_count"); c.kv_heads=read_dim(f,"attention.head_count_kv");
+    c.head_dim=read_dim(f,"attention.key_length"); c.rope_dim=read_dim(f,"rope.dimension_count");
+    c.intermediate=read_dim(f,"feed_forward_length"); c.vocab=f.get("tokenizer.ggml.tokens").array().size();
+    c.trained_context=read_dim(f,"context_length"); c.ssm_conv_kernel=read_dim(f,"ssm.conv_kernel");
+    c.ssm_state_size=read_dim(f,"ssm.state_size"); c.ssm_group_count=read_dim(f,"ssm.group_count");
+    c.ssm_time_step_rank=read_dim(f,"ssm.time_step_rank"); c.ssm_inner_size=read_dim(f,"ssm.inner_size");
+    c.full_attention_interval=read_dim(f,"full_attention_interval");
+    c.eps=float(f.get("qwen35.attention.layer_norm_rms_epsilon").number());
+    c.rope_base=f.get("qwen35.rope.freq_base").number();
+    if(c.layers>256 || c.heads%c.kv_heads || c.rope_dim>c.head_dim || c.rope_dim%2 ||
+       c.ssm_state_size==0 || c.ssm_inner_size%(2*c.ssm_state_size*c.ssm_group_count)!=0 ||
+       !(c.eps>0) || !std::isfinite(c.eps) || !(c.rope_base>0) || !std::isfinite(c.rope_base))
+        throw std::runtime_error("unsupported Qwen3.5 configuration");
+    return c;
+}
+Qwen35Pipeline::Qwen35Pipeline(const Gguf& f,size_t context,size_t threads,const std::filesystem::path& trace_path)
+    :file_(f),cfg_(read_qwen35_config(f)),context_(context),pool_(threads) {
+    if(!context_ || context_>cfg_.trained_context || context_>32768)
+        throw std::invalid_argument("context must be within Qwen3.5 limit and 1..32768");
+    info_={"qwen35",cfg_.hidden,cfg_.layers,1,cfg_.heads,cfg_.kv_heads,cfg_.head_dim,cfg_.vocab,cfg_.trained_context};
+    const size_t h=cfg_.hidden, qwidth=cfg_.heads*cfg_.head_dim, kvwidth=cfg_.kv_heads*cfg_.head_dim;
+    embedding_=checked(f,"token_embd.weight",{h,cfg_.vocab});
+    // This GGUF ties the vocabulary output matrix to token_embd.weight.
+    output_=embedding_;
+    output_norm_=norm_weight(f,"output_norm.weight",h);
+    layers_.reserve(cfg_.layers);
+    for(size_t i=0;i<cfg_.layers;++i) {
+        const auto p="blk."+std::to_string(i)+"."; Layer l;
+        l.attn_norm=checked(f,p+"attn_norm.weight",{h});
+        l.post_norm=checked(f,p+"post_attention_norm.weight",{h});
+        l.ffn_gate=checked(f,p+"ffn_gate.weight",{h,cfg_.intermediate});
+        l.ffn_up=checked(f,p+"ffn_up.weight",{h,cfg_.intermediate});
+        l.ffn_down=checked(f,p+"ffn_down.weight",{cfg_.intermediate,h});
+        l.attn_w=norm_weight(f,p+"attn_norm.weight",h);
+        l.post_w=norm_weight(f,p+"post_attention_norm.weight",h);
+        if(f.tensors().contains(p+"ssm_a")) {
+            l.linear=true;
+            const size_t key_width=cfg_.ssm_group_count*cfg_.ssm_state_size;
+            const size_t value_heads=cfg_.ssm_inner_size/cfg_.ssm_state_size;
+            l.qkv=checked(f,p+"attn_qkv.weight",{h,2*key_width+cfg_.ssm_inner_size});
+            l.gate=checked(f,p+"attn_gate.weight",{h,cfg_.ssm_inner_size});
+            l.alpha=checked(f,p+"ssm_alpha.weight",{h,value_heads});
+            l.beta=checked(f,p+"ssm_beta.weight",{h,value_heads});
+            l.conv=checked(f,p+"ssm_conv1d.weight",{cfg_.ssm_conv_kernel,2*key_width+cfg_.ssm_inner_size});
+            l.dt_bias=checked(f,p+"ssm_dt.bias",{value_heads});
+            l.a_log=checked(f,p+"ssm_a",{value_heads});
+            l.ssm_norm=checked(f,p+"ssm_norm.weight",{cfg_.ssm_state_size});
+            l.ssm_out=checked(f,p+"ssm_out.weight",{cfg_.ssm_inner_size,h});
+            l.ssm_norm_w=norm_weight(f,p+"ssm_norm.weight",cfg_.ssm_state_size);
+            const size_t channels=2*key_width+cfg_.ssm_inner_size;
+            l.conv_history.resize(channels*(cfg_.ssm_conv_kernel-1));
+            l.recurrent.resize(value_heads*cfg_.ssm_state_size*cfg_.ssm_state_size);
+        } else {
+            l.q=checked(f,p+"attn_q.weight",{h,2*qwidth});
+            l.k=checked(f,p+"attn_k.weight",{h,kvwidth});
+            l.v=checked(f,p+"attn_v.weight",{h,kvwidth});
+            l.o=checked(f,p+"attn_output.weight",{qwidth,h});
+            l.q_norm=checked(f,p+"attn_q_norm.weight",{cfg_.head_dim});
+            l.k_norm=checked(f,p+"attn_k_norm.weight",{cfg_.head_dim});
+            l.q_norm_w=norm_weight(f,p+"attn_q_norm.weight",cfg_.head_dim);
+            l.k_norm_w=norm_weight(f,p+"attn_k_norm.weight",cfg_.head_dim);
+            l.keys.resize(context_*kvwidth); l.values.resize(context_*kvwidth);
+        }
+        layers_.push_back(std::move(l));
+    }
+    x_.resize(h); norm_.resize(h); projection_.resize(h); q_.resize(qwidth*2);
+    k_.resize(kvwidth); v_.resize(kvwidth); attn_.resize(qwidth); gate_values_.resize(cfg_.intermediate);
+    up_.resize(cfg_.intermediate); logits_.resize(cfg_.vocab);
+    if(!trace_path.empty()) {
+        trace_.open(trace_path); if(!trace_)throw std::runtime_error("cannot open trace file");
+        trace_<<"position,layer,stage,rms,max_abs,first_0,first_1,first_2,first_3\n"<<std::setprecision(9);
+    }
+}
+size_t Qwen35Pipeline::kv_bytes() const {
+    size_t bytes=0; for(const auto& l:layers_)bytes+=(l.keys.capacity()+l.values.capacity())*sizeof(float); return bytes;
+}
+void Qwen35Pipeline::reset() {
+    position_=0;
+    for(auto& l:layers_) {
+        std::fill(l.keys.begin(),l.keys.end(),0.0f); std::fill(l.values.begin(),l.values.end(),0.0f);
+        std::fill(l.conv_history.begin(),l.conv_history.end(),0.0f);
+        std::fill(l.recurrent.begin(),l.recurrent.end(),0.0f);
+    }
+}
+void Qwen35Pipeline::configure(const PipelineOptions& options) {
+    if(options.int8_matvec)throw std::invalid_argument("Qwen3.5 INT8 matvec is not implemented");
+    if(options.int8_rows_per_tile!=2 && options.int8_rows_per_tile!=4)
+        throw std::invalid_argument("INT8 rows per tile must be 2 or 4");
+}
+void Qwen35Pipeline::set_profile(Profile* profile) {
+    profile_=profile; if(!profile_)return;
+    profile_->memory("model file mapping",file_.file_bytes(),"read-only mapped GGUF weights");
+    profile_->memory("attention KV cache",kv_bytes(),"Qwen3.5 full-attention blocks only");
+    uint64_t recurrent=0,conv=0;
+    for(const auto& l:layers_){recurrent+=l.recurrent.capacity()*sizeof(float);conv+=l.conv_history.capacity()*sizeof(float);}
+    profile_->memory("DeltaNet recurrent state",recurrent,"FP32 per-value-head matrix state");
+    profile_->memory("DeltaNet convolution history",conv,"FP32 causal convolution history");
+}
+void Qwen35Pipeline::project(const Tensor& weight,std::span<const float> input,std::span<float> output) {
+    matvec(weight,input,output,pool_);
+}
+void Qwen35Pipeline::trace(const char* stage,size_t layer,std::span<const float> values) {
+    if(!trace_)return;
+    double ss=0;float peak=0;for(float x:values){ss+=double(x)*x;peak=std::max(peak,std::abs(x));}
+    trace_<<position_<<','<<layer<<','<<stage<<','<<std::sqrt(ss/double(values.size()))<<','<<peak;
+    for(size_t i=0;i<4;++i)trace_<<','<<(i<values.size()?values[i]:0.0f);
+    trace_<<'\n';
+}
+const std::vector<float>& Qwen35Pipeline::forward_batch(std::span<const int>) {
+    throw std::runtime_error("Qwen3.5 batched prefill is not implemented; use token-wise prefill");
+}
+const std::vector<float>& Qwen35Pipeline::forward(int token,bool compute_logits) {
+    if(token<0 || size_t(token)>=cfg_.vocab)throw std::out_of_range("input token");
+    if(position_>=context_)throw std::out_of_range("context exhausted");
+    auto run=[&] {
+        dequantize_row(*embedding_,size_t(token),x_.data());
+        const size_t qwidth=cfg_.heads*cfg_.head_dim,kvwidth=cfg_.kv_heads*cfg_.head_dim;
+        const size_t key_width=cfg_.ssm_group_count*cfg_.ssm_state_size;
+        const size_t value_heads=cfg_.ssm_inner_size/cfg_.ssm_state_size;
+        for(size_t li=0;li<layers_.size();++li) {
+            auto& l=layers_[li];
+            rms(x_,l.attn_w,cfg_.eps,norm_);
+            if(l.linear) {
+                const size_t total=2*key_width+cfg_.ssm_inner_size;
+                std::vector<float> qkv(total), z(cfg_.ssm_inner_size), alpha(value_heads), beta(value_heads);
+                std::array<MatVecOutput,4> tasks{{{l.qkv,qkv},{l.gate,z},{l.alpha,alpha},{l.beta,beta}}};
+                matvec_fused(tasks,norm_,pool_);
+                const size_t history=cfg_.ssm_conv_kernel-1;
+                std::vector<float> activated(total);
+                const float* convw=reinterpret_cast<const float*>(l.conv->data);
+                for(size_t c=0;c<total;++c) {
+                    float sum=0;const float* hist=l.conv_history.data()+c*history;
+                    for(size_t tap=0;tap<history;++tap)sum+=hist[tap]*convw[c*cfg_.ssm_conv_kernel+tap];
+                    sum+=qkv[c]*convw[c*cfg_.ssm_conv_kernel+history];
+                    activated[c]=silu(sum);
+                    for(size_t tap=0;tap+1<history;++tap)l.conv_history[c*history+tap]=hist[tap+1];
+                    l.conv_history[c*history+history-1]=qkv[c];
+                }
+                auto q=std::span<float>(activated.data(),key_width);
+                auto k=std::span<float>(activated.data()+key_width,key_width);
+                auto v=std::span<float>(activated.data()+2*key_width,cfg_.ssm_inner_size);
+                unit_norm(q,cfg_.ssm_group_count,cfg_.ssm_state_size);
+                unit_norm(k,cfg_.ssm_group_count,cfg_.ssm_state_size);
+                const float* alog=reinterpret_cast<const float*>(l.a_log->data);
+                const float* dt=reinterpret_cast<const float*>(l.dt_bias->data);
+                std::vector<float> y(cfg_.ssm_inner_size);
+                for(size_t vh=0;vh<value_heads;++vh) {
+                    const size_t kh=vh/(value_heads/cfg_.ssm_group_count);
+                    const float decay=std::exp(-std::exp(alog[vh])*std::log1p(std::exp(alpha[vh]+dt[vh])));
+                    const float b=sigmoid(beta[vh]);
+                    float* state=l.recurrent.data()+vh*cfg_.ssm_state_size*cfg_.ssm_state_size;
+                    const float* khvec=k.data()+kh*cfg_.ssm_state_size;
+                    const float* qhvec=q.data()+kh*cfg_.ssm_state_size;
+                    const float* vhvec=v.data()+vh*cfg_.ssm_state_size;
+                    std::array<float,128> predicted{}, delta{};
+                    for(size_t i=0;i<cfg_.ssm_state_size;++i)for(size_t j=0;j<cfg_.ssm_state_size;++j) {
+                        float& s=state[i*cfg_.ssm_state_size+j];s*=decay;predicted[j]+=s*khvec[i];
+                    }
+                    for(size_t j=0;j<cfg_.ssm_state_size;++j)delta[j]=(vhvec[j]-predicted[j])*b;
+                    for(size_t i=0;i<cfg_.ssm_state_size;++i)for(size_t j=0;j<cfg_.ssm_state_size;++j)
+                        state[i*cfg_.ssm_state_size+j]+=khvec[i]*delta[j];
+                    for(size_t j=0;j<cfg_.ssm_state_size;++j) {
+                        float value=0;for(size_t i=0;i<cfg_.ssm_state_size;++i)value+=state[i*cfg_.ssm_state_size+j]*qhvec[i];
+                        y[vh*cfg_.ssm_state_size+j]=value/std::sqrt(float(cfg_.ssm_state_size));
+                    }
+                    double ss=0;for(size_t j=0;j<cfg_.ssm_state_size;++j)ss+=double(y[vh*cfg_.ssm_state_size+j])*y[vh*cfg_.ssm_state_size+j];
+                    float scale=1.0f/std::sqrt(float(ss/double(cfg_.ssm_state_size))+cfg_.eps);
+                    for(size_t j=0;j<cfg_.ssm_state_size;++j) {
+                        const size_t ix=vh*cfg_.ssm_state_size+j;
+                        y[ix]=y[ix]*scale*l.ssm_norm_w[j]*silu(z[ix]);
+                    }
+                }
+                project(*l.ssm_out,y,projection_);
+                for(size_t i=0;i<cfg_.hidden;++i)x_[i]+=projection_[i];
+            } else {
+                std::vector<float> qg(2*qwidth);
+                project(*l.q,norm_,qg); project(*l.k,norm_,k_); project(*l.v,norm_,v_);
+                std::copy_n(qg.data(),qwidth,q_.data());
+                auto query=std::span<float>(q_.data(),qwidth);
+                for(size_t h=0;h<cfg_.heads;++h)rms(std::span<const float>(query.data()+h*cfg_.head_dim,cfg_.head_dim),l.q_norm_w,cfg_.eps,std::span<float>(query.data()+h*cfg_.head_dim,cfg_.head_dim));
+                for(size_t h=0;h<cfg_.kv_heads;++h)rms(std::span<const float>(k_.data()+h*cfg_.head_dim,cfg_.head_dim),l.k_norm_w,cfg_.eps,std::span<float>(k_.data()+h*cfg_.head_dim,cfg_.head_dim));
+                rotate_qwen(query,cfg_.heads,cfg_.head_dim,cfg_.rope_dim,position_,cfg_.rope_base);
+                rotate_qwen(k_,cfg_.kv_heads,cfg_.head_dim,cfg_.rope_dim,position_,cfg_.rope_base);
+                std::copy(k_.begin(),k_.end(),l.keys.begin()+position_*kvwidth);
+                std::copy(v_.begin(),v_.end(),l.values.begin()+position_*kvwidth);
+                attention(query,std::span<const float>(l.keys.data(),(position_+1)*kvwidth),
+                    std::span<const float>(l.values.data(),(position_+1)*kvwidth),cfg_.heads,cfg_.kv_heads,cfg_.head_dim,position_+1,attn_,pool_);
+                for(size_t i=0;i<qwidth;++i)attn_[i]*=sigmoid(qg[qwidth+i]);
+                project(*l.o,attn_,projection_);
+                for(size_t i=0;i<cfg_.hidden;++i)x_[i]+=projection_[i];
+            }
+            rms(x_,l.post_w,cfg_.eps,norm_);
+            project(*l.ffn_gate,norm_,gate_values_);project(*l.ffn_up,norm_,up_);
+            for(size_t i=0;i<cfg_.intermediate;++i)gate_values_[i]=silu(gate_values_[i])*up_[i];
+            project(*l.ffn_down,gate_values_,projection_);
+            for(size_t i=0;i<cfg_.hidden;++i)x_[i]+=projection_[i];
+            trace("block",li,x_);
+        }
+        if(compute_logits) {
+            rms(x_,output_norm_,cfg_.eps,norm_); project(*output_,norm_,logits_);
+            for(float value:logits_)if(!std::isfinite(value))throw std::runtime_error("non-finite Qwen3.5 logits");
+        }
+        ++position_;
+    };
+    if(profile_)profile_->measure("qwen35_forward",int64_t(position_),-1,Traffic{},run,true);else run();
+    return logits_;
+}
+} // namespace ainfer

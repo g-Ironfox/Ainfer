@@ -1,4 +1,4 @@
-#include "ainfer/model.h"
+#include "ainfer/nanbeige_pipeline.h"
 #include "ainfer/quant.h"
 #include "ainfer/explain.h"
 #include "ainfer/profile.h"
@@ -31,8 +31,9 @@ std::vector<float> norm_weight(const Gguf& f,const std::string& name,size_t n) {
     auto t=check(f,name,{n}); std::vector<float> out(n); dequantize_row(*t,0,out.data()); return out;
 }
 }
-Model::Model(const Gguf& f,size_t context,size_t threads,const std::filesystem::path& trace_path)
+NanbeigePipeline::NanbeigePipeline(const Gguf& f,size_t context,size_t threads,const std::filesystem::path& trace_path)
     :file_(f),cfg_(read_config(f)),context_(context),pool_(threads) {
+    info_={"nanbeige",cfg_.hidden,cfg_.layers,cfg_.loops,cfg_.heads,cfg_.kv_heads,cfg_.head_dim,cfg_.vocab,cfg_.trained_context};
     if (!context_ || context_>cfg_.trained_context || context_>32768) throw std::invalid_argument("context must be within model limit and 1..32768");
     const size_t h=cfg_.hidden, d=cfg_.head_dim, q=cfg_.heads*d, kv=cfg_.kv_heads*d, ff=cfg_.intermediate;
     const uint64_t bytes=uint64_t(cfg_.layers)*cfg_.loops*context_*kv*2*sizeof(float);
@@ -62,9 +63,13 @@ Model::Model(const Gguf& f,size_t context,size_t threads,const std::filesystem::
         trace_<<"position,logical_layer,stage,rms,max_abs,first_0,first_1,first_2,first_3\n"<<std::setprecision(9);
     }
 }
-size_t Model::kv_bytes() const { return cfg_.layers*cfg_.loops*context_*cfg_.kv_heads*cfg_.head_dim*2*sizeof(float); }
-void Model::reset() { position_=0; }
-void Model::trace(const char* name,int layer,std::span<const float> values) {
+size_t NanbeigePipeline::kv_bytes() const { return cfg_.layers*cfg_.loops*context_*cfg_.kv_heads*cfg_.head_dim*2*sizeof(float); }
+void NanbeigePipeline::configure(const PipelineOptions& options) {
+    set_int8_rows_per_tile(options.int8_rows_per_tile);
+    int8_matvec_=options.int8_matvec;
+}
+void NanbeigePipeline::reset() { position_=0; }
+void NanbeigePipeline::trace(const char* name,int layer,std::span<const float> values) {
     if (!trace_.is_open()) return;
     double ss=0; float max_abs=0;
     for (float v:values) { if (!std::isfinite(v)) throw std::runtime_error("non-finite activation in "+std::string(name)); ss+=double(v)*v; max_abs=std::max(max_abs,std::abs(v)); }
@@ -72,7 +77,7 @@ void Model::trace(const char* name,int layer,std::span<const float> values) {
     for (size_t i=0;i<4;++i) trace_<<','<<(i<values.size()?values[i]:0);
     trace_<<'\n';
 }
-void Model::set_profile(Profile* profile) {
+void NanbeigePipeline::set_profile(Profile* profile) {
     profile_=profile;
     if(!profile_)return;
     profile_->memory("model file mapping",file_.file_bytes(),"只读文件映射虚拟空间，实际驻留由 OS 管理");
@@ -86,13 +91,13 @@ void Model::set_profile(Profile* profile) {
     profile_->memory("copied norm weights",norms,"从映射复制到堆上的归一化权重");
     profile_->note("每步 profile 包含 OS 查询开销；比较优化时保持相同采样设置，并另外用关闭 profile 的运行检查整体速度。");
 }
-bool Model::supports_batched_prefill() const {
+bool NanbeigePipeline::supports_batched_prefill() const {
     if(!int8_matvec_) return false;
     for(const auto& l:layers_) for(const Tensor* t:{l.q,l.k,l.v,l.o,l.gate,l.up,l.down})
         if(!t || (t->type!=12 && t->type!=14)) return false;
     return true;
 }
-const std::vector<float>& Model::forward_batch(std::span<const int> tokens) {
+const std::vector<float>& NanbeigePipeline::forward_batch(std::span<const int> tokens) {
     constexpr size_t tile=16;
     if(tokens.empty() || tokens.size()>context_-position_)
         throw std::out_of_range("batched prefill exceeds context");
@@ -203,7 +208,7 @@ const std::vector<float>& Model::forward_batch(std::span<const int> tokens) {
     int8_cache_valid_=false;
     return logits_;
 }// This is the actual production forward path. Explanation observes the same kernels.
-const std::vector<float>& Model::forward(int token,bool compute_logits) {
+const std::vector<float>& NanbeigePipeline::forward(int token,bool compute_logits) {
     if (token<0 || size_t(token)>=cfg_.vocab) throw std::out_of_range("input token");
     if (position_>=context_) throw std::out_of_range("context exhausted");
     if(explain_) explain_->begin(position_,token,compute_logits);

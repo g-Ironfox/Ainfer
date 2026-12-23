@@ -17,8 +17,12 @@ int main(int argc,char** argv) {
             std::vector<float> row;float x;while(in>>x)row.push_back(x);rows.push_back(std::move(row));
         }
         if (tokens.size()!=3) throw std::runtime_error("bad fixture");
+        if (detect_pipeline_family(file)!=PipelineFamily::nanbeige)
+            throw std::runtime_error("factory detected wrong fixture family");
         for (size_t threads:{1u,4u}) {
-            Model m(file,4,threads);
+            auto pipeline=create_pipeline(file,4,threads);
+            if (pipeline->info().architecture!="nanbeige") throw std::runtime_error("factory built wrong pipeline");
+            auto& m=*pipeline;
             for (size_t pass=0;pass<2;++pass) {
                 m.reset();
                 for (size_t i=0;i<tokens.size();++i) {

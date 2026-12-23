@@ -1,4 +1,6 @@
-#include "ainfer/model.h"
+#include "ainfer/pipeline.h"
+#include "ainfer/nanbeige_pipeline.h"
+#include "ainfer/qwen35_pipeline.h"
 #include "ainfer/tokenizer.h"
 #include "ainfer/explain.h"
 #include "ainfer/profile.h"
@@ -147,13 +149,11 @@ int run(int argc,char** argv) {
     std::unique_ptr<Gguf> file_owner;
     stage("gguf_map_and_parse",-1,{},[&]{file_owner=std::make_unique<Gguf>(o.model);});
     Gguf& file=*file_owner;
-    ModelConfig c{};stage("read_config",-1,{},[&]{c=read_config(file);});
-    std::cerr<<"Nanbeige: "<<c.layers<<" physical layers x "<<c.loops<<" loops; hidden="<<c.hidden
-             <<"; Q/KV heads="<<c.heads<<'/'<<c.kv_heads<<"; head_dim="<<c.head_dim<<"\n";
     if (o.inspect) {
+        const auto* architecture=file.find("general.architecture");
+        if (!architecture) throw std::runtime_error("GGUF is missing general.architecture");
         std::cout<<"GGUF v"<<file.version()<<", "<<file.file_bytes()<<" bytes\n"
-                 <<"vocab="<<c.vocab<<" ff="<<c.intermediate<<" trained_context="<<c.trained_context
-                 <<" rope_base="<<c.rope_base<<" eps="<<c.eps<<" skip_loop_norm="<<c.skip_loop_norm<<"\n";
+                 <<"architecture="<<architecture->text()<<"\n";
         std::vector<std::string> names; for (auto& [name,t]:file.tensors()) { (void)t; names.push_back(name); }
         std::sort(names.begin(),names.end());
         uint64_t parameters=0;
@@ -165,6 +165,9 @@ int run(int argc,char** argv) {
         }
         std::cout<<"physical_parameters="<<parameters<<"\n"; return 0;
     }
+    const auto family=detect_pipeline_family(file);
+    if (family==PipelineFamily::unsupported)
+        throw std::runtime_error("no inference pipeline registered for GGUF architecture: "+file.get("general.architecture").text());
     std::unique_ptr<Tokenizer> tokenizer_owner;
     stage("tokenizer_load",-1,{},[&]{tokenizer_owner=std::make_unique<Tokenizer>(file);});
     Tokenizer& tokenizer=*tokenizer_owner;
@@ -176,6 +179,12 @@ int run(int argc,char** argv) {
         for (int t:tokens) std::cout<<t<<' ';
         std::cout<<"\n--- round trip ---\n"<<tokenizer.decode(tokens,o.raw,true)<<"\n"; return 0;
     }
+    std::unique_ptr<InferencePipeline> model_owner;
+    stage("model_allocate",-1,{},[&]{model_owner=create_pipeline(file,o.context,o.threads,o.trace);});
+    InferencePipeline& model=*model_owner;
+    const auto& c=model.info();
+    std::cerr<<c.architecture<<": "<<c.layers<<" layers; hidden="<<c.hidden
+             <<"; Q/KV heads="<<c.heads<<'/'<<c.kv_heads<<"; head_dim="<<c.head_dim<<"\n";
     if(explain) {
         auto& out=explain->stream();
         out<<"\nMODEL bytes="<<file.file_bytes()<<" hidden="<<c.hidden<<" physical_layers="<<c.layers<<" loops="<<c.loops
@@ -184,12 +193,8 @@ int run(int argc,char** argv) {
         for(size_t i=0;i<tokens.size();++i)out<<"  position="<<i<<" id="<<tokens[i]<<" piece="<<std::quoted(tokenizer.piece(tokens[i],true))<<'\n';
     }
     if (tokens.empty() || tokens.size()+o.max_tokens>o.context) throw std::invalid_argument("prompt tokens + max-tokens exceeds --ctx (prompt="+std::to_string(tokens.size())+")");
-    std::unique_ptr<Model> model_owner;
-    stage("model_allocate",-1,{},[&]{model_owner=std::make_unique<Model>(file,o.context,o.threads,o.trace);});
-    Model& model=*model_owner;
     model.set_profile(profile.get());
-    model.set_int8_matvec(o.int8_matvec);
-    model.set_int8_rows_per_tile(o.int8_rows_per_tile);
+    model.configure(PipelineOptions{o.int8_matvec,o.int8_rows_per_tile});
     if(profile) {
         profile->note(std::string("matvec_path=")+(o.int8_matvec?"experimental-int8":"fp32-reference")+" int8_rows_per_tile="+std::to_string(o.int8_rows_per_tile));
         profile->note("model="+o.model.filename().string()+" context="+std::to_string(o.context)+" threads="+std::to_string(o.threads)+" prompt_tokens="+std::to_string(tokens.size())+" max_tokens="+std::to_string(o.max_tokens));
