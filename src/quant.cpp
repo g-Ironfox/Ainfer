@@ -76,10 +76,64 @@ float fp16_to_float(uint16_t h) {
     else out = sign | ((exponent + 112) << 23) | (mantissa << 13);
     return std::bit_cast<float>(out);
 }
+static int qk_scale(const uint8_t* scales, int g) {
+    if (g < 4) return scales[g] & 63;
+    return (scales[g+4] & 15) | ((scales[g-4] >> 6) << 4);
+}
+static int qk_min(const uint8_t* scales, int g) {
+    if (g < 4) return scales[g+4] & 63;
+    return (scales[g+4] >> 4) | ((scales[g] >> 6) << 4);
+}
+static void iq4_xs(const uint8_t* p, float* y) {
+    static constexpr int8_t kvalues[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+    const float d = fp16_to_float(u16(p));
+    const uint16_t sh = u16(p + 2);
+    const auto* sl = p + 4;
+    const auto* qs = p + 8;
+    for (int ib = 0; ib < 8; ++ib) {
+        const int ls = ((sl[ib / 2] >> (4 * (ib & 1))) & 15) | (((sh >> (2 * ib)) & 3) << 4);
+        const float scale = d * float(ls - 32);
+        const auto* q = qs + ib * 16;
+        for (int j = 0; j < 16; ++j) {
+            y[ib * 32 + j] = scale * float(kvalues[q[j] & 15]);
+            y[ib * 32 + j + 16] = scale * float(kvalues[q[j] >> 4]);
+        }
+    }
+}
+
+static void q5(const uint8_t* p, float* y) {
+    const float d = fp16_to_float(u16(p));
+    const float dm = fp16_to_float(u16(p + 2));
+    const auto* scales = p + 4;
+    const auto* qh = p + 16;
+    const auto* ql = p + 48;
+    unsigned u1 = 1, u2 = 2;
+    int is = 0;
+    for (int j = 0; j < 256; j += 64) {
+        const float d1 = d * float(qk_scale(scales, is));
+        const float m1 = dm * float(qk_min(scales, is));
+        const float d2 = d * float(qk_scale(scales, is + 1));
+        const float m2 = dm * float(qk_min(scales, is + 1));
+        for (int l = 0; l < 32; ++l) y[j + l] = d1 * float((ql[l] & 15) + ((qh[l] & u1) ? 16 : 0)) - m1;
+        for (int l = 0; l < 32; ++l) y[j + 32 + l] = d2 * float((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) - m2;
+        ql += 32; ++is; u1 <<= 2; u2 <<= 2;
+    }
+}
+
+
+static void q8_0(const uint8_t* p, float* out) {
+    const float d = fp16_to_float(u16(p));
+    const auto* qs = reinterpret_cast<const int8_t*>(p + 2);
+    for (size_t i = 0; i < 32; ++i) out[i] = d * float(qs[i]);
+}
+
 void dequantize_block(uint32_t type, const uint8_t* p, float* out) {
-    if (type == 12) q4(p, out);
+    if (type == 8) q8_0(p, out);
+    else if (type == 13) q5(p, out);
+    else if (type == 23) iq4_xs(p, out);
+    else if (type == 12) q4(p, out);
     else if (type == 14) q6(p, out);
-    else throw std::runtime_error("dequantize_block expects Q4_K or Q6_K");
+    else throw std::runtime_error("dequantize_block expects Q8_0, Q5_K, IQ4_XS, Q4_K or Q6_K");
 }
 void dequantize_row(const Tensor& t, size_t row, float* out) {
     const size_t n = size_t(t.shape.at(0));
@@ -87,8 +141,10 @@ void dequantize_row(const Tensor& t, size_t row, float* out) {
     auto p = t.data + row * t.row_bytes();
     if (t.type == 0) { std::memcpy(out, p, n * 4); return; }
     if (t.type == 1) { for (size_t j = 0; j < n; ++j) out[j] = fp16_to_float(u16(p + j*2)); return; }
+    if (t.type == 30) { for (size_t j = 0; j < n; ++j) { uint16_t hi=u16(p+j*2); uint32_t bits=uint32_t(hi)<<16; std::memcpy(out+j,&bits,4); } return; }
     const size_t step = type_bytes(t.type);
-    for (size_t j = 0; j < n; j += 256, p += step) dequantize_block(t.type, p, out + j);
+    const size_t block_size = type_block_size(t.type);
+    for (size_t j = 0; j < n; j += block_size, p += step) dequantize_block(t.type, p, out + j);
 }
 float dot_row(const Tensor& t, size_t row, const float* x) {
     const size_t n = size_t(t.shape[0]);
@@ -99,11 +155,13 @@ float dot_row(const Tensor& t, size_t row, const float* x) {
         for (size_t j = 0; j < n; ++j) sum += fp16_to_float(u16(p+j*2)) * x[j];
         return sum;
     }
+    if (t.type == 30) { float sum=0; for(size_t j=0;j<n;++j){ uint32_t bits=uint32_t(u16(p+j*2))<<16; float v; std::memcpy(&v,&bits,4); sum+=v*x[j]; } return sum; }
     float sum = 0; alignas(64) float block[256];
     const size_t step = type_bytes(t.type);
-    for (size_t j = 0; j < n; j += 256, p += step) {
+    const size_t block_size = type_block_size(t.type);
+    for (size_t j = 0; j < n; j += block_size, p += step) {
         dequantize_block(t.type, p, block);
-        sum += dot(block, x+j, 256);
+        sum += dot(block, x+j, block_size);
     }
     return sum;
 }

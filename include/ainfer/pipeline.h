@@ -17,7 +17,7 @@ struct PipelineOptions {
     bool int8_matvec = false;
     size_t int8_rows_per_tile = 2;
 };
-enum class PipelineFamily { nanbeige, qwen35, unsupported };
+enum class PipelineFamily { nanbeige, qwen35, minicpm5_moe, unsupported };
 PipelineFamily detect_pipeline_family(const Gguf& file);
 class InferencePipeline {
 public:

@@ -1,6 +1,7 @@
 #include "ainfer/pipeline.h"
 #include "ainfer/nanbeige_pipeline.h"
 #include "ainfer/qwen35_pipeline.h"
+#include "ainfer/minicpm5_pipeline.h"
 #include <stdexcept>
 namespace ainfer {
 PipelineFamily detect_pipeline_family(const Gguf& file) {
@@ -9,6 +10,7 @@ PipelineFamily detect_pipeline_family(const Gguf& file) {
     const auto& name=arch->text();
     if (name=="nanbeige") return PipelineFamily::nanbeige;
     if (name=="qwen35") return PipelineFamily::qwen35;
+    if (name=="minicpm5_moe") return PipelineFamily::minicpm5_moe;
     return PipelineFamily::unsupported;
 }
 std::unique_ptr<InferencePipeline> create_pipeline(const Gguf& file,size_t context,size_t threads,
@@ -18,6 +20,8 @@ std::unique_ptr<InferencePipeline> create_pipeline(const Gguf& file,size_t conte
         return std::make_unique<NanbeigePipeline>(file,context,threads,trace);
     case PipelineFamily::qwen35:
         return std::make_unique<Qwen35Pipeline>(file,context,threads,trace);
+    case PipelineFamily::minicpm5_moe:
+        return std::make_unique<MiniCPM5Pipeline>(file,context,threads,trace);
     case PipelineFamily::unsupported:
         throw std::runtime_error("no inference pipeline registered for GGUF architecture: "+file.get("general.architecture").text());
     }

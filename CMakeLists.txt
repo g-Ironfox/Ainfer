@@ -6,7 +6,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(AINFER_NATIVE "Optimize for the build machine CPU" ON)
 find_package(Threads REQUIRED)
 add_library(ainfer_core
-    src/gguf.cpp src/quant.cpp src/tokenizer.cpp src/kernels.cpp src/nanbeige_pipeline.cpp src/qwen35_pipeline.cpp src/pipeline.cpp src/explain.cpp src/profile.cpp)
+    src/gguf.cpp src/quant.cpp src/tokenizer.cpp src/kernels.cpp src/nanbeige_pipeline.cpp src/qwen35_pipeline.cpp src/minicpm5_pipeline.cpp src/pipeline.cpp src/explain.cpp src/profile.cpp)
 target_include_directories(ainfer_core PUBLIC include)
 target_link_libraries(ainfer_core PUBLIC Threads::Threads)
 if(MSVC)
