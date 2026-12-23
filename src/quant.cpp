@@ -127,15 +127,12 @@ inline int32_t dot_u8_i8_32_vec(__m256i a, __m256i b) {
 #if defined(__AVXVNNI__)
     return reduce_i32x8(_mm256_dpbusd_epi32(_mm256_setzero_si256(), a, b));
 #else
-    const auto alo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(a));
-    const auto ahi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(a, 1));
-    const auto blo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(b));
-    const auto bhi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(b, 1));
-    const auto plo = _mm256_mullo_epi16(alo, blo);
-    const auto phi = _mm256_mullo_epi16(ahi, bhi);
-    return reduce_i32x8(_mm256_add_epi32(
-        _mm256_madd_epi16(plo, _mm256_set1_epi16(1)),
-        _mm256_madd_epi16(phi, _mm256_set1_epi16(1))));
+    // Q4_K/Q6_K unpack to unsigned values in [0, 63] and activations are
+    // signed int8.  The maximum pair sum is 2*63*128=16128, so maddubs cannot
+    // saturate its int16 intermediate. This replaces two widen/multiply paths
+    // with one packed unsigned*signed pairwise multiply-add.
+    const auto pairs = _mm256_maddubs_epi16(a, b);
+    return reduce_i32x8(_mm256_madd_epi16(pairs, _mm256_set1_epi16(1)));
 #endif
 }
 inline int32_t dot_u8_i8_32(const uint8_t* a, const int8_t* b) {
@@ -147,11 +144,10 @@ inline int32_t dot_u8_i8_16_vec(__m128i a, __m128i b) {
 #if defined(__AVXVNNI__)
     return reduce_i32x4(_mm_dpbusd_epi32(_mm_setzero_si128(), a, b));
 #else
-    const auto au = _mm_cvtepu8_epi16(a);
-    const auto bs = _mm_cvtepi8_epi16(b);
-    const auto products = _mm_mullo_epi16(au, bs);
-    const auto values = _mm_madd_epi16(products, _mm_set1_epi16(1));
-    return reduce_i32x4(values);
+    // Same safe range as the 32-byte variant above; use the 128-bit form for
+    // Q6_K's 16-value scale groups.
+    const auto pairs = _mm_maddubs_epi16(a, b);
+    return reduce_i32x4(_mm_madd_epi16(pairs, _mm_set1_epi16(1)));
 #endif
 }
 #else
@@ -162,7 +158,93 @@ int32_t dot_u8_i8_32(const uint8_t* a, const int8_t* b) {
 int32_t sum_i8_32(const int8_t* x) {int32_t s=0;for(int i=0;i<32;++i)s+=x[i];return s;}
 int32_t sum_i8_16(const int8_t* x) {int32_t s=0;for(int i=0;i<16;++i)s+=x[i];return s;}
 }
+#if defined(__AVXVNNI__)
+namespace {
+float dot_row_int8_vnni(const Tensor& t,size_t row,const int8_t* xq,const float* xs,const int32_t* sum16) {
+    const size_t n=size_t(t.shape.at(0));
+    if(row>=t.elements()/n)throw std::out_of_range("tensor row");
+    if(t.type!=12 && t.type!=14)throw std::invalid_argument("dot_row_int8 expects Q4_K or Q6_K");
+    const size_t blocks=n/256;
+    const uint8_t* p=t.data+row*t.row_bytes();
+    __m256 q4_acc=_mm256_setzero_ps();
+    __m128 q6_acc=_mm_setzero_ps();
+    float correction=0.0f;
+    for(size_t block=0;block<blocks;++block,p+=type_bytes(t.type)) {
+        const int8_t* xb=xq+block*256;
+        const float* sb=xs+block*8;
+        if(t.type==12) {
+            const float d=fp16_to_float(u16(p));
+            const float m=fp16_to_float(u16(p+2));
+            const uint8_t* sc=p+4;
+            const uint8_t* qs=p+16;
+for(int g=0;g<8;++g) {
+                int scale,minimum;
+                if(g<4){scale=sc[g]&63;minimum=sc[g+4]&63;}
+                else{scale=(sc[g+4]&15)|((sc[g-4]>>6)<<4);minimum=(sc[g+4]>>4)|((sc[g]>>6)<<4);}
+                const uint8_t* packed=qs+(g/2)*32;
+                const auto bytes=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(packed));
+                const auto mask=_mm256_set1_epi8(0x0f);
+                const auto lo=_mm256_and_si256(bytes,mask);
+                const auto hi=_mm256_and_si256(_mm256_srli_epi16(_mm256_and_si256(bytes,_mm256_set1_epi16(static_cast<int16_t>(0xF0F0))),4),mask);
+                const auto wq=(g%2)==0?lo:hi;
+                const size_t sum_index=block*16+size_t(g)*2;
+                const int32_t sumx=sum16?sum16[sum_index]+sum16[sum_index+1]:sum_i8_32(xb+g*32);
+                const auto partial=_mm256_dpbusd_epi32(_mm256_setzero_si256(),wq,
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb+g*32)));
+                const float coeff=d*float(scale)*sb[g];
+                q4_acc=_mm256_add_ps(q4_acc,_mm256_mul_ps(_mm256_cvtepi32_ps(partial),_mm256_set1_ps(coeff)));
+                correction-=m*float(minimum)*float(sumx)*sb[g];
+            }
+        } else {
+            const float d=fp16_to_float(u16(p+208));
+            for(int half=0;half<2;++half)for(int g=0;g<4;++g) {
+                int8_t sc0,sc1;
+                std::memcpy(&sc0,p+192+half*8+g*2,1);
+                std::memcpy(&sc1,p+193+half*8+g*2,1);
+                for(int half16=0;half16<2;++half16) {
+                    const uint8_t* low=p+half*64;
+                    const uint8_t* high=p+128+half*32;
+                    const int start=half*128+g*32+half16*16;
+                    const int8_t scale=half16?sc1:sc0;
+                    const int8_t* x16=xb+start;
+                    const auto lowv=_mm_loadu_si128(reinterpret_cast<const __m128i*>(low+(g%2)*32+half16*16));
+                    const auto highv=_mm_loadu_si128(reinterpret_cast<const __m128i*>(high+half16*16));
+                    const int low_shift=(g/2)*4;
+                    const auto low4=low_shift==0
+                        ? _mm_and_si128(lowv,_mm_set1_epi8(0x0f))
+                        : _mm_and_si128(_mm_srli_epi16(_mm_and_si128(lowv,_mm_set1_epi16(static_cast<int16_t>(0xF0F0))),4),_mm_set1_epi8(0x0f));
+                    const int high_shift=g*2;
+                    const int high_mask=0x0303<<high_shift;
+                    const auto high2=_mm_and_si128(
+                        _mm_srli_epi16(_mm_and_si128(highv,_mm_set1_epi16(static_cast<int16_t>(high_mask))),high_shift),
+                        _mm_set1_epi8(0x03));
+                    const auto high_nibble=_mm_and_si128(_mm_slli_epi16(high2,4),_mm_set1_epi16(static_cast<int16_t>(0xF0FF)));
+                    const auto wq=_mm_or_si128(low4,high_nibble);
+                    const size_t sum_index=block*16+size_t(start)/16;
+                    const int32_t sumx=sum16?sum16[sum_index]:sum_i8_16(x16);
+                    const auto partial=_mm_dpbusd_epi32(_mm_setzero_si128(),wq,
+                        _mm_loadu_si128(reinterpret_cast<const __m128i*>(x16)));
+                    const float coeff=d*float(scale)*sb[start/32];
+                    q6_acc=_mm_add_ps(q6_acc,_mm_mul_ps(_mm_cvtepi32_ps(partial),_mm_set1_ps(coeff)));
+                    correction-=32.0f*float(sumx)*coeff;
+                }
+            }
+        }
+    }
+    const __m256 q4_pairs=_mm256_hadd_ps(q4_acc,q4_acc);
+    const __m256 q4_quads=_mm256_hadd_ps(q4_pairs,q4_pairs);
+    const float q4_sum=_mm_cvtss_f32(_mm256_castps256_ps128(q4_quads))+
+        _mm_cvtss_f32(_mm256_extractf128_ps(q4_quads,1));
+    const __m128 q6_pairs=_mm_hadd_ps(q6_acc,q6_acc);
+    const __m128 q6_quads=_mm_hadd_ps(q6_pairs,q6_pairs);
+    return q4_sum+_mm_cvtss_f32(q6_quads)+correction;
+}
+}
+#endif
 float dot_row_int8(const Tensor& t,size_t row,const int8_t* xq,const float* xs,const int32_t* sum16) {
+#if defined(__AVXVNNI__)
+    return dot_row_int8_vnni(t,row,xq,xs,sum16);
+#else
     const size_t n=size_t(t.shape.at(0));if(row>=t.elements()/n)throw std::out_of_range("tensor row");
     if(t.type!=12 && t.type!=14) throw std::invalid_argument("dot_row_int8 expects Q4_K or Q6_K");
     const size_t blocks=n/256; const uint8_t* p=t.data+row*t.row_bytes();
@@ -241,6 +323,7 @@ float dot_row_int8(const Tensor& t,size_t row,const int8_t* xq,const float* xs,c
         }
     }
     return total0 + total1;
+#endif
 }
 
 void dot_row_int8_batch(const Tensor& t, size_t row, size_t batch,
