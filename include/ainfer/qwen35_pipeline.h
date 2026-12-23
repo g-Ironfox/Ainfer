@@ -68,5 +68,12 @@ private:
     std::vector<int8_t> int8_batch_quant_;
     std::vector<float> int8_batch_scales_;
     std::vector<int32_t> int8_batch_sum16_;
+    // forward_batch() workspaces. resize() retains capacity across prefill calls;
+    // token-state buffers grow with the requested prompt batch, tile buffers cap at 16.
+    std::vector<float> batch_states_,batch_next_states_;
+    std::vector<float> batch_normalized_,batch_qg_,batch_q_,batch_k_,batch_v_,batch_attn_;
+    std::vector<float> batch_projected_,batch_gate_,batch_up_;
+    std::vector<float> batch_ssm_qkv_,batch_ssm_z_,batch_ssm_alpha_,batch_ssm_beta_;
+    std::vector<float> batch_ssm_activated_,batch_ssm_y_,batch_predicted_,batch_delta_;
 };
 } // namespace ainfer

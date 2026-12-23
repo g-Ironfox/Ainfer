@@ -290,14 +290,28 @@ const std::vector<float>& Qwen35Pipeline::forward_batch(std::span<const int> tok
     const size_t value_heads=cfg_.ssm_inner_size/cfg_.ssm_state_size;
     const size_t ssm_total=2*key_width+cfg_.ssm_inner_size;
     const size_t max_batch=std::min(tile,batch_total);
-    std::vector<float> states(batch_total*hidden),next_states(batch_total*hidden);
-    std::vector<float> normalized(max_batch*hidden),qg(max_batch*2*qwidth),q(max_batch*qwidth);
-    std::vector<float> k(max_batch*kvwidth),v(max_batch*kvwidth),attn(max_batch*qwidth);
-    std::vector<float> projected(max_batch*hidden),gate(max_batch*ff),up(max_batch*ff);
-    std::vector<float> ssm_qkv(max_batch*ssm_total),ssm_z(max_batch*cfg_.ssm_inner_size);
-    std::vector<float> ssm_alpha(max_batch*value_heads),ssm_beta(max_batch*value_heads);
-    std::vector<float> ssm_activated(max_batch*ssm_total),ssm_y(max_batch*cfg_.ssm_inner_size);
-    std::vector<float> predicted(value_heads*cfg_.ssm_state_size),delta(value_heads*cfg_.ssm_state_size);
+    // Keep batch scratch on the pipeline so repeated prefill calls only resize
+    // already-owned vectors. The state pair scales with the requested token count;
+    // all layer/tile intermediates are bounded by the 16-token tile.
+    auto& states=batch_states_; states.resize(batch_total*hidden);
+    auto& next_states=batch_next_states_; next_states.resize(batch_total*hidden);
+    auto& normalized=batch_normalized_; normalized.resize(max_batch*hidden);
+    auto& qg=batch_qg_; qg.resize(max_batch*2*qwidth);
+    auto& q=batch_q_; q.resize(max_batch*qwidth);
+    auto& k=batch_k_; k.resize(max_batch*kvwidth);
+    auto& v=batch_v_; v.resize(max_batch*kvwidth);
+    auto& attn=batch_attn_; attn.resize(max_batch*qwidth);
+    auto& projected=batch_projected_; projected.resize(max_batch*hidden);
+    auto& gate=batch_gate_; gate.resize(max_batch*ff);
+    auto& up=batch_up_; up.resize(max_batch*ff);
+    auto& ssm_qkv=batch_ssm_qkv_; ssm_qkv.resize(max_batch*ssm_total);
+    auto& ssm_z=batch_ssm_z_; ssm_z.resize(max_batch*cfg_.ssm_inner_size);
+    auto& ssm_alpha=batch_ssm_alpha_; ssm_alpha.resize(max_batch*value_heads);
+    auto& ssm_beta=batch_ssm_beta_; ssm_beta.resize(max_batch*value_heads);
+    auto& ssm_activated=batch_ssm_activated_; ssm_activated.resize(max_batch*ssm_total);
+    auto& ssm_y=batch_ssm_y_; ssm_y.resize(max_batch*cfg_.ssm_inner_size);
+    auto& predicted=batch_predicted_; predicted.resize(value_heads*cfg_.ssm_state_size);
+    auto& delta=batch_delta_; delta.resize(value_heads*cfg_.ssm_state_size);
     for(size_t b=0;b<batch_total;++b)
         dequantize_row(*embedding_,size_t(tokens[b]),states.data()+b*hidden);
 
