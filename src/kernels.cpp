@@ -168,7 +168,11 @@ void matvec_int8_quantized_fused(std::span<const MatVecOutput> tasks,
     size_t total_tiles = 0;
     for (const auto& task : tasks) {
         if (!task.weight || task.weight->shape.size()!=2 || task.weight->shape[0]!=quantized.size() ||
-            task.weight->shape[1]!=task.output.size() || (task.weight->type!=12 && task.weight->type!=14))
+            task.weight->shape[1]!=task.output.size() ||
+            (task.weight->type!=0 && task.weight->type!=1 && task.weight->type!=8 &&
+             task.weight->type!=12 && task.weight->type!=13 && task.weight->type!=14 &&
+             task.weight->type!=18 && task.weight->type!=21 && task.weight->type!=23 &&
+             task.weight->type!=30))
             throw std::invalid_argument("fused INT8 matvec shape mismatch");
         total_tiles += (task.output.size()+rows_per_tile-1)/rows_per_tile;
     }

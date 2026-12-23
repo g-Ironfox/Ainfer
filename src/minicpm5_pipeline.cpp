@@ -1,3 +1,4 @@
+#include <array>
 #include "ainfer/minicpm5_pipeline.h"
 #include "ainfer/quant.h"
 #include "ainfer/profile.h"
@@ -113,34 +114,50 @@ void MiniCPM5Pipeline::moe(const Layer& l,std::span<const float> in,int layer) {
                 std::span<float>(int8_scales_.data(),in.size()/32),
                 std::span<int32_t>(int8_sum16_.data(),in.size()/16));
         }
+        auto expert_view = [](const Tensor& tensor,size_t expert,size_t rows) {
+            Tensor view=tensor;
+            const size_t row_bytes=tensor.row_bytes();
+            const size_t expert_bytes=rows*row_bytes;
+            view.shape={tensor.shape[0],uint64_t(rows)};
+            view.data=tensor.data+expert*expert_bytes;
+            view.offset=tensor.offset+expert*expert_bytes;
+            view.bytes=expert_bytes;
+            return view;
+        };
         for(size_t ei=0;ei<top_k_;++ei){
             const size_t e=size_t(ids[ei]);
-            const size_t gbase=e*expert_ff_, dbase=e*hidden_;
-            pool_.parallel_for(expert_ff_,[&](size_t a,size_t b){
-                for(size_t j=a;j<b;++j){
-                    if (use_int8) {
-                        expert_gate_[j]=dot_row_int8(*l.exp_gate,gbase+j,int8_quant_.data(),int8_scales_.data(),int8_sum16_.data());
-                        expert_up_[j]=dot_row_int8(*l.exp_up,gbase+j,int8_quant_.data(),int8_scales_.data(),int8_sum16_.data());
-                    } else {
-                        expert_gate_[j]=dot_row(*l.exp_gate,gbase+j,in.data());
-                        expert_up_[j]=dot_row(*l.exp_up,gbase+j,in.data());
-                    }
-                    expert_gate_[j]=expert_gate_[j]/(1+std::exp(-expert_gate_[j]))*expert_up_[j];
-                }
-            });
+            Tensor gate_view=expert_view(*l.exp_gate,e,expert_ff_);
+            Tensor up_view=expert_view(*l.exp_up,e,expert_ff_);
+            std::array<MatVecOutput,2> gate_up_tasks{{
+                {&gate_view,std::span<float>(expert_gate_)},
+                {&up_view,std::span<float>(expert_up_)}
+            }};
+            if (use_int8) {
+                matvec_int8_quantized_fused(gate_up_tasks,
+                    std::span<const int8_t>(int8_quant_.data(),in.size()),
+                    std::span<const float>(int8_scales_.data(),in.size()/32),
+                    std::span<const int32_t>(int8_sum16_.data(),in.size()/16),pool_);
+            } else {
+                matvec_fused(gate_up_tasks,in,pool_);
+            }
+            for(size_t j=0;j<expert_ff_;++j)
+                expert_gate_[j]=expert_gate_[j]/(1+std::exp(-expert_gate_[j]))*expert_up_[j];
             if (use_int8) {
                 quantize_int8(std::span<const float>(expert_gate_.data(),expert_gate_.size()),
                     std::span<int8_t>(int8_quant_.data(),expert_gate_.size()),
                     std::span<float>(int8_scales_.data(),expert_gate_.size()/32),
                     std::span<int32_t>(int8_sum16_.data(),expert_gate_.size()/16));
             }
-            pool_.parallel_for(hidden_,[&](size_t a,size_t b){
-                for(size_t j=a;j<b;++j) {
-                    expert_out_[j] = use_int8
-                        ? dot_row_int8(*l.exp_down,dbase+j,int8_quant_.data(),int8_scales_.data(),int8_sum16_.data())
-                        : dot_row(*l.exp_down,dbase+j,expert_gate_.data());
-                }
-            });
+            Tensor down_view=expert_view(*l.exp_down,e,hidden_);
+            if (use_int8) {
+                matvec_int8_quantized(down_view,
+                    std::span<const int8_t>(int8_quant_.data(),expert_gate_.size()),
+                    std::span<const float>(int8_scales_.data(),expert_gate_.size()/32),
+                    std::span<const int32_t>(int8_sum16_.data(),expert_gate_.size()/16),
+                    expert_out_,pool_);
+            } else {
+                matvec(down_view,expert_gate_,expert_out_);
+            }
             for(size_t j=0;j<hidden_;++j)ffn_out_[j]+=w[ei]*expert_out_[j];
         }
     });

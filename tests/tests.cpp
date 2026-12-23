@@ -156,6 +156,10 @@ void test_quant() {
                       q4_input_q,q4_input_scale,q4_sum16);
     check_fused_tiles(Tensor{"q6_rows",{256,1},14,0,210,q6.data()},210,
                       input_q,input_scale,sum16);
+    check_fused_tiles(Tensor{"iq3s_rows",{256,1},21,0,110,iq3s.data()},110,
+                      q4_input_q,q4_input_scale,q4_sum16);
+    check_fused_tiles(Tensor{"iq3xxs_rows",{256,1},18,0,98,iq3xxs.data()},98,
+                      q4_input_q,q4_input_scale,q4_sum16);
 }
 void test_kernels() {
     ThreadPool pool(4);
