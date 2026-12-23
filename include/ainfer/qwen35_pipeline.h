@@ -47,6 +47,8 @@ private:
     const Tensor *embedding_=nullptr,*output_=nullptr;
     std::vector<Layer> layers_;
     std::vector<float> output_norm_,x_,norm_,projection_,q_,k_,v_,attn_,gate_values_,up_,logits_;
+    // Per-head attention score storage, sized once to the full context window.
+    std::vector<float> attention_scores_;
     // Forward scratch is allocated once and reused for every token/layer.  Qwen3.5
     // decode is single-threaded at the pipeline level, so these buffers are safe to
     // share across layers and avoid repeated heap allocation in forward().

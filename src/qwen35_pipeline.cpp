@@ -6,6 +6,9 @@
 #include <cmath>
 #include <iomanip>
 #include <stdexcept>
+#if defined(__AVX2__) || defined(_M_AVX2)
+#include <immintrin.h>
+#endif
 namespace ainfer {
 namespace {
 size_t read_dim(const Gguf& f,const std::string& key) {
@@ -25,6 +28,48 @@ std::vector<float> norm_weight(const Gguf& f,const std::string& name,size_t n) {
 float sigmoid(float x) { return 1.0f/(1.0f+std::exp(-x)); }
 float silu(float x) { return x*sigmoid(x); }
 float softplus(float x) { return x>20.0f ? x : std::log1p(std::exp(x)); }
+// DeltaNet state rows are contiguous in key_dim. Keep a portable scalar path,
+// and process eight FP32 elements at a time when the translation unit targets AVX2.
+float decay_dot(float* state,const float* key,size_t n,float decay) {
+#if defined(__AVX2__) || defined(_M_AVX2)
+    const __m256 vd=_mm256_set1_ps(decay);
+    __m256 acc=_mm256_setzero_ps();
+    size_t i=0;
+    for(;i+8<=n;i+=8) {
+        const __m256 s=_mm256_mul_ps(_mm256_loadu_ps(state+i),vd);
+        _mm256_storeu_ps(state+i,s);
+        acc=_mm256_add_ps(acc,_mm256_mul_ps(s,_mm256_loadu_ps(key+i)));
+    }
+    alignas(32) float lanes[8]; _mm256_store_ps(lanes,acc);
+    float sum=lanes[0]+lanes[1]+lanes[2]+lanes[3]+lanes[4]+lanes[5]+lanes[6]+lanes[7];
+    for(;i<n;++i) { state[i]*=decay; sum+=state[i]*key[i]; }
+    return sum;
+#else
+    float sum=0.0f;
+    for(size_t i=0;i<n;++i) { state[i]*=decay; sum+=state[i]*key[i]; }
+    return sum;
+#endif
+}
+float update_and_query(float* state,const float* key,const float* query,size_t n,float delta) {
+#if defined(__AVX2__) || defined(_M_AVX2)
+    const __m256 vd=_mm256_set1_ps(delta);
+    __m256 acc=_mm256_setzero_ps();
+    size_t i=0;
+    for(;i+8<=n;i+=8) {
+        const __m256 updated=_mm256_add_ps(_mm256_loadu_ps(state+i),_mm256_mul_ps(vd,_mm256_loadu_ps(key+i)));
+        _mm256_storeu_ps(state+i,updated);
+        acc=_mm256_add_ps(acc,_mm256_mul_ps(updated,_mm256_loadu_ps(query+i)));
+    }
+    alignas(32) float lanes[8]; _mm256_store_ps(lanes,acc);
+    float sum=lanes[0]+lanes[1]+lanes[2]+lanes[3]+lanes[4]+lanes[5]+lanes[6]+lanes[7];
+    for(;i<n;++i) { state[i]+=delta*key[i]; sum+=state[i]*query[i]; }
+    return sum;
+#else
+    float sum=0.0f;
+    for(size_t i=0;i<n;++i) { state[i]+=delta*key[i]; sum+=state[i]*query[i]; }
+    return sum;
+#endif
+}
 void rms(std::span<const float> x,std::span<const float> w,float eps,std::span<float> out) {
     double sum=0; for(float a:x) sum+=double(a)*a;
     const float scale=1.0f/std::sqrt(float(sum/double(x.size()))+eps);
@@ -132,6 +177,7 @@ Qwen35Pipeline::Qwen35Pipeline(const Gguf& f,size_t context,size_t threads,const
     }
     x_.resize(h); norm_.resize(h); projection_.resize(h); q_.resize(qwidth*2);
     k_.resize(kvwidth); v_.resize(kvwidth); attn_.resize(qwidth); gate_values_.resize(cfg_.intermediate);
+    attention_scores_.resize(cfg_.heads*context_);
     up_.resize(cfg_.intermediate); logits_.resize(cfg_.vocab);
     // Allocate all per-forward scratch once.  These vectors are reused across
     // layers/tokens; only their contents change during forward().
@@ -177,6 +223,7 @@ void Qwen35Pipeline::set_profile(Profile* profile) {
     profile_=profile; if(!profile_)return;
     profile_->memory("model file mapping",file_.file_bytes(),"read-only mapped GGUF weights");
     profile_->memory("attention KV cache",kv_bytes(),"Qwen3.5 full-attention blocks only");
+    profile_->memory("attention score scratch",attention_scores_.capacity()*sizeof(float),"reused per-head score workspace");
     profile_->memory("RoPE sin/cos lookup",(rope_cos_.capacity()+rope_sin_.capacity())*sizeof(float),
                      "precomputed position-major rotary factors");
     uint64_t recurrent=0,conv=0;
@@ -334,22 +381,15 @@ const std::vector<float>& Qwen35Pipeline::forward_batch(std::span<const int> tok
                         const float* qhvec=qb.data()+kh*cfg_.ssm_state_size;
                         const float* vhvec=vb.data()+vh*cfg_.ssm_state_size;
                         for(size_t value=0;value<cfg_.ssm_state_size;++value) {
-                            float prediction=0.0f;
-                            for(size_t key=0;key<cfg_.ssm_state_size;++key) {
-                                float& sv=state[value*cfg_.ssm_state_size+key];
-                                sv*=decay; prediction+=sv*khvec[key];
-                            }
+                            float* row=state+value*cfg_.ssm_state_size;
+                            const float prediction=decay_dot(row,khvec,cfg_.ssm_state_size,decay);
                             predicted[vh*cfg_.ssm_state_size+value]=prediction;
                             delta[vh*cfg_.ssm_state_size+value]=(vhvec[value]-prediction)*beta;
                         }
                         for(size_t value=0;value<cfg_.ssm_state_size;++value) {
-                            const size_t row=value*cfg_.ssm_state_size;
+                            float* row=state+value*cfg_.ssm_state_size;
                             const float update=delta[vh*cfg_.ssm_state_size+value];
-                            float result=0.0f;
-                            for(size_t key=0;key<cfg_.ssm_state_size;++key) {
-                                float& sv=state[row+key]; sv+=update*khvec[key]; result+=sv*qhvec[key];
-                            }
-                            y[vh*cfg_.ssm_state_size+value]=result;
+                            y[vh*cfg_.ssm_state_size+value]=update_and_query(row,khvec,qhvec,cfg_.ssm_state_size,update);
                         }
                         double ss=0.0;
                         for(size_t j=0;j<cfg_.ssm_state_size;++j) ss+=double(y[vh*cfg_.ssm_state_size+j])*y[vh*cfg_.ssm_state_size+j];
@@ -394,7 +434,8 @@ const std::vector<float>& Qwen35Pipeline::forward_batch(std::span<const int> tok
                     attention(std::span<const float>(q.data()+b*qwidth,qwidth),
                         std::span<const float>(layer.keys.data(),live),std::span<const float>(layer.values.data(),live),
                         cfg_.heads,cfg_.kv_heads,cfg_.head_dim,abs_first+b+1,
-                        std::span<float>(attn.data()+b*qwidth,qwidth),pool_);
+                        std::span<float>(attn.data()+b*qwidth,qwidth),pool_,nullptr,
+                        std::span<float>(attention_scores_.data(),cfg_.heads*(position_+b+1)));
                     const float* qgb=qg.data()+b*2*qwidth;
                     for(size_t h=0;h<cfg_.heads;++h)for(size_t j=0;j<cfg_.head_dim;++j) {
                         const size_t ix=h*cfg_.head_dim+j;
@@ -483,12 +524,8 @@ const std::vector<float>& Qwen35Pipeline::forward(int token,bool compute_logits)
                     // State is [value_dim, key_dim], matching ggml's
                     // [head_v_dim, head_k_dim, n_head_v] view.
                     for(size_t value=0;value<cfg_.ssm_state_size;++value) {
-                        float prediction=0.0f;
-                        for(size_t key=0;key<cfg_.ssm_state_size;++key) {
-                            float& s=state[value*cfg_.ssm_state_size+key];
-                            s*=decay;
-                            prediction+=s*khvec[key];
-                        }
+                        float* row=state+value*cfg_.ssm_state_size;
+                        const float prediction=decay_dot(row,khvec,cfg_.ssm_state_size,decay);
                         predicted[value]=prediction;
                         delta[value]=(vhvec[value]-prediction)*b;
                     }
@@ -497,15 +534,9 @@ const std::vector<float>& Qwen35Pipeline::forward(int token,bool compute_logits)
                     // must complete first (delta couples every key), but this
                     // fuses two full state traversals into one.
                     for(size_t value=0;value<cfg_.ssm_state_size;++value) {
-                        const size_t row=value*cfg_.ssm_state_size;
+                        float* row=state+value*cfg_.ssm_state_size;
                         const float update=delta[value];
-                        float result=0.0f;
-                        for(size_t key=0;key<cfg_.ssm_state_size;++key) {
-                            float& state_value=state[row+key];
-                            state_value+=update*khvec[key];
-                            result+=state_value*qhvec[key];
-                        }
-                        y[vh*cfg_.ssm_state_size+value]=result;
+                        y[vh*cfg_.ssm_state_size+value]=update_and_query(row,khvec,qhvec,cfg_.ssm_state_size,update);
                     }
                     double ss=0;for(size_t j=0;j<cfg_.ssm_state_size;++j)ss+=double(y[vh*cfg_.ssm_state_size+j])*y[vh*cfg_.ssm_state_size+j];
                     float scale=1.0f/std::sqrt(float(ss/double(cfg_.ssm_state_size))+cfg_.eps);
@@ -536,7 +567,8 @@ const std::vector<float>& Qwen35Pipeline::forward(int token,bool compute_logits)
                 std::copy(k_.begin(),k_.end(),l.keys.begin()+position_*kvwidth);
                 std::copy(v_.begin(),v_.end(),l.values.begin()+position_*kvwidth);
                 attention(query,std::span<const float>(l.keys.data(),(position_+1)*kvwidth),
-                    std::span<const float>(l.values.data(),(position_+1)*kvwidth),cfg_.heads,cfg_.kv_heads,cfg_.head_dim,position_+1,attn_,pool_);
+                    std::span<const float>(l.values.data(),(position_+1)*kvwidth),cfg_.heads,cfg_.kv_heads,cfg_.head_dim,position_+1,attn_,pool_,nullptr,
+                    std::span<float>(attention_scores_.data(),cfg_.heads*(position_+1)));
                 for(size_t h=0;h<cfg_.heads;++h) for(size_t j=0;j<cfg_.head_dim;++j) attn_[h*cfg_.head_dim+j]*=sigmoid(qg[h*2*cfg_.head_dim+cfg_.head_dim+j]);
                 project(*l.o,attn_,projection_);
                 for(size_t i=0;i<cfg_.hidden;++i)x_[i]+=projection_[i];

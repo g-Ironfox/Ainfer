@@ -207,20 +207,23 @@ void softmax(std::span<float> x) {
 }
 void attention(std::span<const float> q, std::span<const float> k, std::span<const float> v,
                size_t heads, size_t kv_heads, size_t dim, size_t tokens,
-               std::span<float> out, ThreadPool& pool, AttentionDetails* details) {
+               std::span<float> out, ThreadPool& pool, AttentionDetails* details, std::span<float> score_scratch) {
     size_t width = kv_heads*dim;
-    if (!heads || !kv_heads || heads%kv_heads || !dim || !tokens || q.size()!=heads*dim || out.size()!=q.size() || k.size()!=tokens*width || v.size()!=k.size()) throw std::invalid_argument("attention shape mismatch");
+    if (!heads || !kv_heads || heads%kv_heads || !dim || !tokens || q.size()!=heads*dim || out.size()!=q.size() || k.size()!=tokens*width || v.size()!=k.size() ||
+        (!score_scratch.empty() && score_scratch.size()<heads*tokens)) throw std::invalid_argument("attention shape mismatch");
     pool.parallel_for(heads,[&](size_t b,size_t e) {
         // Decode commonly has short contexts; keep score scratch on the stack
         // and only allocate for longer prefill/context windows.
         std::array<float,256> short_scores{};
         std::vector<float> long_scores;
-        if(tokens>short_scores.size()) long_scores.resize(tokens);
-        std::span<float> scores=tokens<=short_scores.size()
-            ? std::span<float>(short_scores.data(),tokens)
-            : std::span<float>(long_scores);
+        if(score_scratch.empty() && tokens>short_scores.size()) long_scores.resize(tokens);
         float scale = 1.0f/std::sqrt(float(dim));
         for (size_t h = b; h < e; ++h) {
+            std::span<float> scores = !score_scratch.empty()
+                ? score_scratch.subspan(h*tokens,tokens)
+                : (tokens<=short_scores.size()
+                    ? std::span<float>(short_scores.data(),tokens)
+                    : std::span<float>(long_scores));
             size_t kh = h/(heads/kv_heads);
             auto started = details && h==0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             for (size_t t = 0; t < tokens; ++t) {

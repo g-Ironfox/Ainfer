@@ -60,5 +60,6 @@ struct AttentionDetails {
 };
 void attention(std::span<const float> q, std::span<const float> keys, std::span<const float> values,
                size_t heads, size_t kv_heads, size_t head_dim, size_t tokens,
-               std::span<float> out, ThreadPool& pool, AttentionDetails* details = nullptr);
+               std::span<float> out, ThreadPool& pool, AttentionDetails* details = nullptr,
+               std::span<float> score_scratch = {});
 } // namespace ainfer
