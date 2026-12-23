@@ -46,21 +46,27 @@ void matvec(const Tensor& w, std::span<const float> x, std::span<float> y, Threa
 }
 void matvec_fused(std::span<const MatVecOutput> tasks, std::span<const float> input, ThreadPool& pool) {
     if (tasks.empty()) throw std::invalid_argument("matvec_fused requires at least one task");
-    std::vector<size_t> ends; ends.reserve(tasks.size());
     size_t total_rows = 0;
     for (const auto& task : tasks) {
         if (!task.weight || task.weight->shape.size() != 2 || task.weight->shape[0] != input.size() ||
             task.weight->shape[1] != task.output.size())
             throw std::invalid_argument("fused matvec shape mismatch");
-        total_rows += task.output.size(); ends.push_back(total_rows);
+        total_rows += task.output.size();
     }
     pool.parallel_for(total_rows, [&](size_t b, size_t e) {
-        for (size_t index = b; index < e; ++index) {
-            const auto it = std::upper_bound(ends.begin(), ends.end(), index);
-            const size_t ti = size_t(it - ends.begin());
-            const size_t begin = ti ? ends[ti-1] : 0;
-            const auto& task = tasks[ti];
-            task.output[index-begin] = dot_row(*task.weight, index-begin, input.data());
+        // Each worker walks task boundaries once, rather than binary-searching
+        // the task table for every output row.
+        size_t task_begin = 0;
+        for (const auto& task : tasks) {
+            const size_t task_end = task_begin + task.output.size();
+            const size_t first = std::max(b, task_begin);
+            const size_t last = std::min(e, task_end);
+            for (size_t index = first; index < last; ++index) {
+                const size_t row = index - task_begin;
+                task.output[row] = dot_row(*task.weight, row, input.data());
+            }
+            task_begin = task_end;
+            if (task_begin >= e) break;
         }
     });
 }
@@ -95,26 +101,29 @@ void matmul_int8_quantized_batch_fused(std::span<const BatchMatVecOutput> tasks,
     if(quantized.size()<batch*input_width || scales.size()<batch*scale_stride ||
        (!sum16.empty() && sum16.size()<batch*sum_stride))
         throw std::invalid_argument("batched INT8 activation shape mismatch");
-    std::vector<size_t> ends; ends.reserve(tasks.size());
     size_t total_rows=0;
     for(const auto& task:tasks) {
         if(!task.weight || task.weight->shape.size()!=2 || size_t(task.weight->shape[0])!=input_width ||
            (task.weight->type!=12 && task.weight->type!=14) ||
            task.output.size()!=batch*size_t(task.weight->shape[1]))
             throw std::invalid_argument("batched INT8 projection shape mismatch");
-        total_rows+=size_t(task.weight->shape[1]); ends.push_back(total_rows);
+        total_rows+=size_t(task.weight->shape[1]);
     }
     pool.parallel_for(total_rows,[&](size_t begin,size_t end) {
         std::array<float,16> values{};
-        for(size_t index=begin;index<end;++index) {
-            const auto it=std::upper_bound(ends.begin(),ends.end(),index);
-            const size_t ti=size_t(it-ends.begin());
-            const size_t row=index-(ti?ends[ti-1]:0);
-            const auto& task=tasks[ti];
-            dot_row_int8_batch(*task.weight,row,batch,input_width,quantized.data(),
-                               scales.data(),sum16.empty()?nullptr:sum16.data(),values.data());
+        size_t task_begin=0;
+        for(const auto& task:tasks) {
             const size_t rows=size_t(task.weight->shape[1]);
-            for(size_t b=0;b<batch;++b)task.output[b*rows+row]=values[b];
+            const size_t task_end=task_begin+rows;
+            const size_t first=std::max(begin,task_begin),last=std::min(end,task_end);
+            for(size_t index=first;index<last;++index) {
+                const size_t row=index-task_begin;
+                dot_row_int8_batch(*task.weight,row,batch,input_width,quantized.data(),
+                                   scales.data(),sum16.empty()?nullptr:sum16.data(),values.data());
+                for(size_t b=0;b<batch;++b)task.output[b*rows+row]=values[b];
+            }
+            task_begin=task_end;
+            if(task_begin>=end)break;
         }
     });
 }template<size_t Rows>
@@ -136,27 +145,31 @@ void matvec_int8_quantized_fused(std::span<const MatVecOutput> tasks,
     if (quantized.empty() || quantized.size()%32 || scales.size() < quantized.size()/32 ||
         (!sum16.empty() && sum16.size() < quantized.size()/16))
         throw std::invalid_argument("fused INT8 activation shape mismatch");
-    std::vector<size_t> ends; ends.reserve(tasks.size());
     size_t total_tiles = 0;
     for (const auto& task : tasks) {
         if (!task.weight || task.weight->shape.size()!=2 || task.weight->shape[0]!=quantized.size() ||
             task.weight->shape[1]!=task.output.size() || (task.weight->type!=12 && task.weight->type!=14))
             throw std::invalid_argument("fused INT8 matvec shape mismatch");
         total_tiles += (task.output.size()+rows_per_tile-1)/rows_per_tile;
-        ends.push_back(total_tiles);
     }
     const int32_t* sums = sum16.empty() ? nullptr : sum16.data();
     pool.parallel_for(total_tiles, [&](size_t b, size_t e) {
-        for (size_t tile=b; tile<e; ++tile) {
-            const auto it = std::upper_bound(ends.begin(), ends.end(), tile);
-            const size_t ti = size_t(it - ends.begin());
-            const size_t first_tile = ti ? ends[ti-1] : 0;
-            const size_t row = (tile-first_tile)*rows_per_tile;
-            const size_t count = std::min(rows_per_tile, tasks[ti].output.size()-row);
-            if (rows_per_tile == 4)
-                compute_int8_row_tile<4>(tasks[ti],row,quantized.data(),scales.data(),sums,count);
-            else
-                compute_int8_row_tile<2>(tasks[ti],row,quantized.data(),scales.data(),sums,count);
+        size_t task_begin=0;
+        for(const auto& task:tasks) {
+            const size_t rows=task.output.size();
+            const size_t task_tiles=(rows+rows_per_tile-1)/rows_per_tile;
+            const size_t task_end=task_begin+task_tiles;
+            const size_t first=std::max(b,task_begin),last=std::min(e,task_end);
+            for(size_t tile=first;tile<last;++tile) {
+                const size_t row=(tile-task_begin)*rows_per_tile;
+                const size_t count=std::min(rows_per_tile,rows-row);
+                if (rows_per_tile == 4)
+                    compute_int8_row_tile<4>(task,row,quantized.data(),scales.data(),sums,count);
+                else
+                    compute_int8_row_tile<2>(task,row,quantized.data(),scales.data(),sums,count);
+            }
+            task_begin=task_end;
+            if(task_begin>=e)break;
         }
     });
 }
@@ -198,7 +211,14 @@ void attention(std::span<const float> q, std::span<const float> k, std::span<con
     size_t width = kv_heads*dim;
     if (!heads || !kv_heads || heads%kv_heads || !dim || !tokens || q.size()!=heads*dim || out.size()!=q.size() || k.size()!=tokens*width || v.size()!=k.size()) throw std::invalid_argument("attention shape mismatch");
     pool.parallel_for(heads,[&](size_t b,size_t e) {
-        std::vector<float> scores(tokens);
+        // Decode commonly has short contexts; keep score scratch on the stack
+        // and only allocate for longer prefill/context windows.
+        std::array<float,256> short_scores{};
+        std::vector<float> long_scores;
+        if(tokens>short_scores.size()) long_scores.resize(tokens);
+        std::span<float> scores=tokens<=short_scores.size()
+            ? std::span<float>(short_scores.data(),tokens)
+            : std::span<float>(long_scores);
         float scale = 1.0f/std::sqrt(float(dim));
         for (size_t h = b; h < e; ++h) {
             size_t kh = h/(heads/kv_heads);
@@ -210,12 +230,12 @@ void attention(std::span<const float> q, std::span<const float> k, std::span<con
             }
             if(details && h==0) {
                 details->score_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
-                details->raw_scores=scores;started=std::chrono::steady_clock::now();
+                details->raw_scores.assign(scores.begin(),scores.end());started=std::chrono::steady_clock::now();
             }
             softmax(scores);
             if(details && h==0) {
                 details->softmax_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
-                details->probabilities=scores;started=std::chrono::steady_clock::now();
+                details->probabilities.assign(scores.begin(),scores.end());started=std::chrono::steady_clock::now();
             }
             auto dest = out.subspan(h*dim,dim); std::fill(dest.begin(),dest.end(),0.0f);
             for (size_t t = 0; t < tokens; ++t) {
