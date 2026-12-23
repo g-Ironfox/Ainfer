@@ -197,6 +197,10 @@ Qwen35Pipeline::Qwen35Pipeline(const Gguf& f,size_t context,size_t threads,const
     int8_quant_.resize(int8_width);
     int8_scales_.resize((int8_width+31)/32);
     int8_sum16_.resize((int8_width+15)/16);
+    constexpr size_t batch_tile=16;
+    int8_batch_quant_.resize(batch_tile*int8_width);
+    int8_batch_scales_.resize(batch_tile*((int8_width+31)/32));
+    int8_batch_sum16_.resize(batch_tile*((int8_width+15)/16));
     if(!trace_path.empty()) {
         trace_.open(trace_path); if(!trace_)throw std::runtime_error("cannot open trace file");
         trace_<<"position,layer,stage,rms,max_abs,first_0,first_1,first_2,first_3\n"<<std::setprecision(9);
@@ -230,7 +234,7 @@ void Qwen35Pipeline::set_profile(Profile* profile) {
     for(const auto& l:layers_){recurrent+=l.recurrent.capacity()*sizeof(float);conv+=l.conv_history.capacity()*sizeof(float);}
     profile_->memory("DeltaNet recurrent state",recurrent,"FP32 per-value-head matrix state");
     profile_->memory("DeltaNet convolution history",conv,"FP32 causal convolution history");
-    profile_->memory("INT8 activation workspace",int8_quant_.capacity()*sizeof(int8_t)+int8_scales_.capacity()*sizeof(float)+int8_sum16_.capacity()*sizeof(int32_t),"reused activation quantization buffers");
+    profile_->memory("INT8 activation workspace",int8_quant_.capacity()*sizeof(int8_t)+int8_scales_.capacity()*sizeof(float)+int8_sum16_.capacity()*sizeof(int32_t)+int8_batch_quant_.capacity()*sizeof(int8_t)+int8_batch_scales_.capacity()*sizeof(float)+int8_batch_sum16_.capacity()*sizeof(int32_t),"reused single-token and batch quantization buffers");
 }
 void Qwen35Pipeline::quantize_input(std::span<const float> input) {
     if(input.size()>int8_quant_.size()) throw std::invalid_argument("Qwen3.5 INT8 input is wider than the workspace");
@@ -285,7 +289,6 @@ const std::vector<float>& Qwen35Pipeline::forward_batch(std::span<const int> tok
     const size_t ff=cfg_.intermediate, key_width=cfg_.ssm_group_count*cfg_.ssm_state_size;
     const size_t value_heads=cfg_.ssm_inner_size/cfg_.ssm_state_size;
     const size_t ssm_total=2*key_width+cfg_.ssm_inner_size;
-    const size_t max_width=std::max({hidden,qwidth,kvwidth,ff,cfg_.ssm_inner_size,ssm_total});
     const size_t max_batch=std::min(tile,batch_total);
     std::vector<float> states(batch_total*hidden),next_states(batch_total*hidden);
     std::vector<float> normalized(max_batch*hidden),qg(max_batch*2*qwidth),q(max_batch*qwidth);
@@ -295,9 +298,6 @@ const std::vector<float>& Qwen35Pipeline::forward_batch(std::span<const int> tok
     std::vector<float> ssm_alpha(max_batch*value_heads),ssm_beta(max_batch*value_heads);
     std::vector<float> ssm_activated(max_batch*ssm_total),ssm_y(max_batch*cfg_.ssm_inner_size);
     std::vector<float> predicted(value_heads*cfg_.ssm_state_size),delta(value_heads*cfg_.ssm_state_size);
-    std::vector<int8_t> quantized(max_batch*max_width);
-    std::vector<float> scales(max_batch*((max_width+31)/32));
-    std::vector<int32_t> sums(max_batch*((max_width+15)/16));
     for(size_t b=0;b<batch_total;++b)
         dequantize_row(*embedding_,size_t(tokens[b]),states.data()+b*hidden);
 
@@ -318,16 +318,10 @@ const std::vector<float>& Qwen35Pipeline::forward_batch(std::span<const int> tok
             }
             return;
         }
-        const size_t scale_stride=width/32,sum_stride=width/16;
-        for(size_t b=0;b<batch;++b)
-            quantize_int8(input.subspan(b*width,width),
-                std::span<int8_t>(quantized.data()+b*width,width),
-                std::span<float>(scales.data()+b*scale_stride,scale_stride),
-                std::span<int32_t>(sums.data()+b*sum_stride,sum_stride));
-        matmul_int8_quantized_batch_fused(tasks,batch,width,
-            std::span<const int8_t>(quantized.data(),batch*width),
-            std::span<const float>(scales.data(),batch*scale_stride),
-            std::span<const int32_t>(sums.data(),batch*sum_stride),pool_);
+        matmul_int8_batch_fused(tasks,batch,width,input,
+            std::span<int8_t>(int8_batch_quant_.data(),batch*width),
+            std::span<float>(int8_batch_scales_.data(),batch*(width/32)),
+            std::span<int32_t>(int8_batch_sum16_.data(),batch*(width/16)),pool_);
     };
 
     for(size_t li=0;li<layers_.size();++li) {

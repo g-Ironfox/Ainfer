@@ -42,6 +42,12 @@ void matvec_int8_quantized(const Tensor& weight, std::span<const int8_t> quantiz
 void matmul_int8_quantized_batch_fused(std::span<const BatchMatVecOutput> tasks,
     size_t batch, size_t input_width, std::span<const int8_t> quantized,
     std::span<const float> scales, std::span<const int32_t> sum16, ThreadPool& pool);
+// Quantize a float batch into caller-owned scratch and immediately run its fused
+// INT8 projections. Scratch uses compact [batch, input_width] packing.
+void matmul_int8_batch_fused(std::span<const BatchMatVecOutput> tasks,
+    size_t batch, size_t input_width, std::span<const float> input,
+    std::span<int8_t> quantized, std::span<float> scales,
+    std::span<int32_t> sum16, ThreadPool& pool);
 void matvec_int8_quantized_fused(std::span<const MatVecOutput> tasks,
                                   std::span<const int8_t> quantized, std::span<const float> scales,
                                   std::span<const int32_t> sum16, ThreadPool& pool, size_t rows_per_tile = 2);

@@ -126,6 +126,26 @@ void matmul_int8_quantized_batch_fused(std::span<const BatchMatVecOutput> tasks,
         }
     });
 }
+void matmul_int8_batch_fused(std::span<const BatchMatVecOutput> tasks,
+    size_t batch,size_t input_width,std::span<const float> input,
+    std::span<int8_t> quantized,std::span<float> scales,
+    std::span<int32_t> sum16,ThreadPool& pool) {
+    if(!batch || !input_width || input_width%32 || input.size()!=batch*input_width ||
+       quantized.size()<input.size() || scales.size()<batch*(input_width/32) ||
+       sum16.size()<batch*(input_width/16))
+        throw std::invalid_argument("fused INT8 float batch shape mismatch");
+    const size_t scale_stride=input_width/32,sum_stride=input_width/16;
+    for(size_t b=0;b<batch;++b)
+        quantize_int8(input.subspan(b*input_width,input_width),
+            quantized.subspan(b*input_width,input_width),
+            scales.subspan(b*scale_stride,scale_stride),
+            sum16.subspan(b*sum_stride,sum_stride));
+    matmul_int8_quantized_batch_fused(tasks,batch,input_width,
+        std::span<const int8_t>(quantized.data(),input.size()),
+        std::span<const float>(scales.data(),batch*scale_stride),
+        std::span<const int32_t>(sum16.data(),batch*sum_stride),pool);
+}
+
 template<size_t Rows>
 void compute_int8_row_tile(const MatVecOutput& task, size_t first_row,
                            const int8_t* quantized, const float* scales,

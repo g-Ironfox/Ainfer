@@ -64,5 +64,9 @@ private:
     std::vector<int8_t> int8_quant_;
     std::vector<float> int8_scales_;
     std::vector<int32_t> int8_sum16_;
+    // Batch-prefill quantization workspace, retained across forward_batch calls.
+    std::vector<int8_t> int8_batch_quant_;
+    std::vector<float> int8_batch_scales_;
+    std::vector<int32_t> int8_batch_sum16_;
 };
 } // namespace ainfer
