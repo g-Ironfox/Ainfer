@@ -24,7 +24,7 @@ public:
     void configure(const PipelineOptions& options) override;
     void set_explain(Explain* explanation) override { explain_=explanation; }
     const std::vector<float>& forward(int token,bool compute_logits=true) override;
-    bool supports_batched_prefill() const override { return false; }
+    bool supports_batched_prefill() const override { return true; }
     const std::vector<float>& forward_batch(std::span<const int>) override;
 private:
     struct Layer {

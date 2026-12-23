@@ -36,6 +36,15 @@ int main(int argc,char**argv){
         for(int token:arithmetic)arithmetic_logits=model->forward(token);
         const auto predicted=std::distance(arithmetic_logits.begin(),std::max_element(arithmetic_logits.begin(),arithmetic_logits.end()));
         if(predicted!=tokenizer.id("4"))throw std::runtime_error("Qwen DeltaNet arithmetic sentinel mismatch");
+        const auto sequential_logits=arithmetic_logits;
+        model->reset();
+        if(!model->supports_batched_prefill())throw std::runtime_error("Qwen batch prefill capability not advertised");
+        const auto& batch_logits=model->forward_batch(arithmetic);
+        if(model->position()!=arithmetic.size() || batch_logits.size()!=sequential_logits.size())
+            throw std::runtime_error("Qwen batch prefill state/logit shape mismatch");
+        for(size_t i=0;i<batch_logits.size();++i)
+            if(!std::isfinite(batch_logits[i]) || std::abs(batch_logits[i]-sequential_logits[i])>1.0e-5f)
+                throw std::runtime_error("Qwen batch prefill differs from token-wise execution");
         auto int8_model=create_pipeline(file,8,2);
         int8_model->configure(PipelineOptions{true,2});
         int8_model->reset();

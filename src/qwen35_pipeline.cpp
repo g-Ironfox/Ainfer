@@ -224,8 +224,19 @@ void Qwen35Pipeline::trace(const char* stage,size_t layer,std::span<const float>
     for(size_t i=0;i<4;++i)trace_<<','<<(i<values.size()?values[i]:0.0f);
     trace_<<'\n';
 }
-const std::vector<float>& Qwen35Pipeline::forward_batch(std::span<const int>) {
-    throw std::runtime_error("Qwen3.5 batched prefill is not implemented; use token-wise prefill");
+const std::vector<float>& Qwen35Pipeline::forward_batch(std::span<const int> tokens) {
+    if(tokens.empty()) throw std::invalid_argument("Qwen3.5 batch prefill requires at least one token");
+    if(tokens.size()>context_-position_) throw std::out_of_range("batched prefill exceeds context");
+    // Validate the entire request before mutating recurrent state or KV caches.
+    for(int token:tokens)
+        if(token<0 || size_t(token)>=cfg_.vocab) throw std::out_of_range("input token");
+    // DeltaNet blocks carry recurrent state from one token to the next. Until
+    // their recurrent scan is batched, stream the batch through the same token
+    // pipeline; this keeps mixed DeltaNet/full-attention semantics exact while
+    // allowing callers to use the common batch-prefill API.
+    for(size_t i=0;i<tokens.size();++i)
+        forward(tokens[i],i+1==tokens.size());
+    return logits_;
 }
 const std::vector<float>& Qwen35Pipeline::forward(int token,bool compute_logits) {
     if(token<0 || size_t(token)>=cfg_.vocab)throw std::out_of_range("input token");
