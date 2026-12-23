@@ -30,14 +30,15 @@ void rms(std::span<const float> x,std::span<const float> w,float eps,std::span<f
     const float scale=1.0f/std::sqrt(float(sum/double(x.size()))+eps);
     for(size_t i=0;i<x.size();++i)out[i]=x[i]*scale*w[i];
 }
-void rotate_qwen(std::span<float> x,size_t heads,size_t dim,size_t rotary,size_t pos,double base) {
-    if(x.size()!=heads*dim || rotary>dim || rotary%2)throw std::invalid_argument("Qwen3.5 RoPE shape mismatch");
+void rotate_qwen(std::span<float> x,size_t heads,size_t dim,size_t rotary,
+                 std::span<const float> cosine,std::span<const float> sine) {
+    const size_t pairs=rotary/2;
+    if(x.size()!=heads*dim || rotary>dim || rotary%2 || cosine.size()<pairs || sine.size()<pairs)
+        throw std::invalid_argument("Qwen3.5 RoPE shape mismatch");
     // GGML RoPE uses the interleaved pair layout: (0,1), (2,3), ... .
-    // Qwen3.5's full-attention path uses the same layout.
-    for(size_t h=0;h<heads;++h)for(size_t j=0;j<rotary;j+=2) {
-        const double angle=double(pos)*std::pow(base,-double(j)/double(rotary));
-        const float c=float(std::cos(angle)),s=float(std::sin(angle));
-        const size_t i=h*dim+j;
+    for(size_t h=0;h<heads;++h)for(size_t pair=0;pair<pairs;++pair) {
+        const size_t j=pair*2, i=h*dim+j;
+        const float c=cosine[pair],s=sine[pair];
         const float a=x[i],b=x[i+1];
         x[i]=a*c-b*s; x[i+1]=a*s+b*c;
     }
@@ -75,6 +76,15 @@ Qwen35Pipeline::Qwen35Pipeline(const Gguf& f,size_t context,size_t threads,const
     if(!context_ || context_>cfg_.trained_context || context_>32768)
         throw std::invalid_argument("context must be within Qwen3.5 limit and 1..32768");
     info_={"qwen35",cfg_.hidden,cfg_.layers,1,cfg_.heads,cfg_.kv_heads,cfg_.head_dim,cfg_.vocab,cfg_.trained_context};
+    const size_t rope_pairs=cfg_.rope_dim/2;
+    rope_cos_.resize(context_*rope_pairs);
+    rope_sin_.resize(context_*rope_pairs);
+    for(size_t pos=0;pos<context_;++pos)for(size_t pair=0;pair<rope_pairs;++pair) {
+        const double frequency=std::pow(cfg_.rope_base,-double(pair*2)/double(cfg_.rope_dim));
+        const double angle=double(pos)*frequency;
+        rope_cos_[pos*rope_pairs+pair]=float(std::cos(angle));
+        rope_sin_[pos*rope_pairs+pair]=float(std::sin(angle));
+    }
     const size_t h=cfg_.hidden, qwidth=cfg_.heads*cfg_.head_dim, kvwidth=cfg_.kv_heads*cfg_.head_dim;
     embedding_=checked(f,"token_embd.weight",{h,cfg_.vocab});
     // This GGUF ties the vocabulary output matrix to token_embd.weight.
@@ -167,6 +177,8 @@ void Qwen35Pipeline::set_profile(Profile* profile) {
     profile_=profile; if(!profile_)return;
     profile_->memory("model file mapping",file_.file_bytes(),"read-only mapped GGUF weights");
     profile_->memory("attention KV cache",kv_bytes(),"Qwen3.5 full-attention blocks only");
+    profile_->memory("RoPE sin/cos lookup",(rope_cos_.capacity()+rope_sin_.capacity())*sizeof(float),
+                     "precomputed position-major rotary factors");
     uint64_t recurrent=0,conv=0;
     for(const auto& l:layers_){recurrent+=l.recurrent.capacity()*sizeof(float);conv+=l.conv_history.capacity()*sizeof(float);}
     profile_->memory("DeltaNet recurrent state",recurrent,"FP32 per-value-head matrix state");
@@ -309,8 +321,12 @@ const std::vector<float>& Qwen35Pipeline::forward(int token,bool compute_logits)
                 auto query=std::span<float>(q_.data(),qwidth);
                 for(size_t h=0;h<cfg_.heads;++h)rms(std::span<const float>(query.data()+h*cfg_.head_dim,cfg_.head_dim),l.q_norm_w,cfg_.eps,std::span<float>(query.data()+h*cfg_.head_dim,cfg_.head_dim));
                 for(size_t h=0;h<cfg_.kv_heads;++h)rms(std::span<const float>(k_.data()+h*cfg_.head_dim,cfg_.head_dim),l.k_norm_w,cfg_.eps,std::span<float>(k_.data()+h*cfg_.head_dim,cfg_.head_dim));
-                rotate_qwen(query,cfg_.heads,cfg_.head_dim,cfg_.rope_dim,position_,cfg_.rope_base);
-                rotate_qwen(k_,cfg_.kv_heads,cfg_.head_dim,cfg_.rope_dim,position_,cfg_.rope_base);
+                rotate_qwen(query,cfg_.heads,cfg_.head_dim,cfg_.rope_dim,
+                    std::span<const float>(rope_cos_.data()+position_*(cfg_.rope_dim/2),cfg_.rope_dim/2),
+                    std::span<const float>(rope_sin_.data()+position_*(cfg_.rope_dim/2),cfg_.rope_dim/2));
+                rotate_qwen(k_,cfg_.kv_heads,cfg_.head_dim,cfg_.rope_dim,
+                    std::span<const float>(rope_cos_.data()+position_*(cfg_.rope_dim/2),cfg_.rope_dim/2),
+                    std::span<const float>(rope_sin_.data()+position_*(cfg_.rope_dim/2),cfg_.rope_dim/2));
                 std::copy(k_.begin(),k_.end(),l.keys.begin()+position_*kvwidth);
                 std::copy(v_.begin(),v_.end(),l.values.begin()+position_*kvwidth);
                 attention(query,std::span<const float>(l.keys.data(),(position_+1)*kvwidth),

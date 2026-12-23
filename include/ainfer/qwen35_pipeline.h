@@ -52,6 +52,8 @@ private:
     // share across layers and avoid repeated heap allocation in forward().
     std::vector<float> ssm_qkv_,ssm_z_,ssm_alpha_,ssm_beta_,ssm_activated_;
     std::vector<float> ssm_y_,ssm_predicted_,ssm_delta_,full_qg_;
+    // Position-major [context, rotary_dim/2] lookup tables shared by all full-attention layers.
+    std::vector<float> rope_cos_,rope_sin_;
     std::ofstream trace_;
     Profile* profile_=nullptr;
     Explain* explain_=nullptr;
