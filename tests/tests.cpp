@@ -1,6 +1,7 @@
 #include "ainfer/quant.h"
 #include "ainfer/kernels.h"
 #include <array>
+#include <numeric>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -75,6 +76,44 @@ void test_quant() {
     for (size_t b=0;b<input_q.size();b+=16)
         for (size_t j=0;j<16;++j) sum16[b/16] += input_q[b+j];
     close(dot_row_int8(t,0,input_q.data(),input_scale.data(),sum16.data()),float(q6_ref),2e-3f);
+
+    // Exercise the fused IQ3 decode/dot paths with non-zero packed data and
+    // compare both float and INT8 activation paths with an independent
+    // dequantized reference.
+    auto check_iq3_dot = [&](uint32_t type, size_t bytes, const char* name) {
+        std::vector<uint8_t> packed(bytes);
+        for (size_t i = 0; i < packed.size(); ++i) packed[i] = uint8_t(i * 37u + 11u);
+        put16(packed.data(), 0x3800);
+        std::array<float,256> decoded{};
+        dequantize_block(type, packed.data(), decoded.data());
+        Tensor tensor{name,{256,1},type,0,bytes,packed.data()};
+        double ref_float = 0.0;
+        for (size_t i = 0; i < decoded.size(); ++i) ref_float += double(decoded[i]) * input[i];
+        close(dot_row(tensor,0,input.data()), float(ref_float), 2e-2f);
+        std::array<int8_t,256> qinput{};
+        std::array<float,8> qscale{};
+        for (size_t i = 0; i < qinput.size(); ++i) qinput[i] = int8_t(int(i * 29u % 255u) - 127);
+        for (size_t i = 0; i < qscale.size(); ++i) qscale[i] = 0.002f + float(i) * 0.0005f;
+        double ref_int8 = 0.0;
+        for (size_t i = 0; i < decoded.size(); ++i)
+            ref_int8 += double(decoded[i]) * double(qinput[i]) * qscale[i / 32];
+        close(dot_row_int8(tensor,0,qinput.data(),qscale.data()), float(ref_int8), 2e-2f);
+    };
+    check_iq3_dot(21, 110, "iq3_s_nonzero");
+    check_iq3_dot(18, 98, "iq3_xxs_nonzero");
+    // IQ3_S and IQ3_XXS lookup-grid zero vectors.
+    std::array<uint8_t,110> iq3s{}; put16(iq3s.data(),0x3c00);
+    std::array<float,256> iq3_expected{};
+    dequantize_block(21,iq3s.data(),iq3_expected.data());
+    for(float v:iq3_expected) close(v,1.0f);
+    Tensor iq3s_tensor{"iq3_s",{256,1},21,0,110,iq3s.data()};
+    close(dot_row(iq3s_tensor,0,input.data()),float(std::accumulate(input.begin(),input.end(),0.0f)),1e-3f);
+
+    std::array<uint8_t,98> iq3xxs{}; put16(iq3xxs.data(),0x3c00);
+    dequantize_block(18,iq3xxs.data(),iq3_expected.data());
+    for(float v:iq3_expected) close(v,1.0f);
+    Tensor iq3xxs_tensor{"iq3_xxs",{256,1},18,0,98,iq3xxs.data()};
+    close(dot_row(iq3xxs_tensor,0,input.data()),float(std::accumulate(input.begin(),input.end(),0.0f)),1e-3f);
 
     // Exercise fused 2-/4-row tiles, including non-multiple tails and
     // different projection row counts (as in QKV / Gate-Up scheduling).

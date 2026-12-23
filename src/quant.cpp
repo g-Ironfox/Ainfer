@@ -10,7 +10,10 @@
 #include <stdexcept>
 namespace ainfer {
 namespace {
+#include "iq3s_grid.inc"
+#include "iq3xxs_grid.inc"
 uint16_t u16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
+static constexpr uint8_t kIq3SignBits[8] = {1, 2, 4, 8, 16, 32, 64, 128};
 void q4(const uint8_t* p, float* y) {
     const float d = fp16_to_float(u16(p));
     const float m = fp16_to_float(u16(p + 2));
@@ -46,6 +49,128 @@ void q6(const uint8_t* p, float* y) {
             }
         }
     }
+}
+inline int iq3_signed(uint8_t value, uint8_t sign_mask) {
+    return (sign_mask & value) ? -1 : 1;
+}
+
+// IQ3 blocks are laid out as eight 32-value groups.  Keep the lookup-table
+// values in the integer domain and fuse decode with the dot product; materializing
+// 256 floats per row is especially expensive for the low-bit MoE expert weights.
+float dot_iq3s_block(const uint8_t* p, const float* x) {
+    const float d = fp16_to_float(u16(p));
+    const uint8_t* qs = p + 2;
+    const uint8_t* qh = qs + 64;
+    const uint8_t* signs = qh + 8;
+    const uint8_t* scales = signs + 32;
+    float total = 0.0f;
+    for (int group = 0; group < 8; ++group) {
+        const int scale_index = group / 2;
+        const float coeff = d * float((group & 1) ? (1 + 2 * (scales[scale_index] >> 4))
+                                                  : (1 + 2 * (scales[scale_index] & 0x0f)));
+        const uint8_t qh_byte = qh[group];
+        const uint8_t* group_qs = qs + group * 8;
+        const uint8_t* group_signs = signs + group * 4;
+        float sum = 0.0f;
+        for (int l = 0; l < 4; ++l) {
+            const auto* grid1 = reinterpret_cast<const uint8_t*>(&kIq3sGrid[
+                group_qs[2 * l + 0] | ((qh_byte << (8 - 2 * l)) & 256)]);
+            const auto* grid2 = reinterpret_cast<const uint8_t*>(&kIq3sGrid[
+                group_qs[2 * l + 1] | ((qh_byte << (7 - 2 * l)) & 256)]);
+            const uint8_t sign = group_signs[l];
+            const size_t base = size_t(group) * 32 + size_t(l) * 8;
+            for (int j = 0; j < 4; ++j) {
+                sum += float(grid1[j] * iq3_signed(kIq3SignBits[j], sign)) * x[base + j];
+                sum += float(grid2[j] * iq3_signed(kIq3SignBits[j + 4], sign)) * x[base + j + 4];
+            }
+        }
+        total += coeff * sum;
+    }
+    return total;
+}
+
+float dot_iq3xxs_block(const uint8_t* p, const float* x) {
+    const float d = fp16_to_float(u16(p));
+    const uint8_t* qs = p + 2;
+    const uint8_t* scales_and_signs = qs + 64;
+    float total = 0.0f;
+    for (int group = 0; group < 8; ++group) {
+        uint32_t aux32;
+        std::memcpy(&aux32, scales_and_signs + 4 * group, sizeof(aux32));
+        const float coeff = d * float(0.5f + float(aux32 >> 28)) * 0.5f;
+        const uint8_t* group_qs = qs + group * 8;
+        float sum = 0.0f;
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t sign = kSignsIq2xs[(aux32 >> (7 * l)) & 127];
+            const auto* grid1 = reinterpret_cast<const uint8_t*>(&kIq3xxsGrid[group_qs[2 * l + 0]]);
+            const auto* grid2 = reinterpret_cast<const uint8_t*>(&kIq3xxsGrid[group_qs[2 * l + 1]]);
+            const size_t base = size_t(group) * 32 + size_t(l) * 8;
+            for (int j = 0; j < 4; ++j) {
+                sum += float(grid1[j] * iq3_signed(kIq3SignBits[j], sign)) * x[base + j];
+                sum += float(grid2[j] * iq3_signed(kIq3SignBits[j + 4], sign)) * x[base + j + 4];
+            }
+        }
+        total += coeff * sum;
+    }
+    return total;
+}
+
+float dot_iq3s_block_int8(const uint8_t* p, const int8_t* x, const float* xs) {
+    const float d = fp16_to_float(u16(p));
+    const uint8_t* qs = p + 2;
+    const uint8_t* qh = qs + 64;
+    const uint8_t* signs = qh + 8;
+    const uint8_t* scales = signs + 32;
+    float total = 0.0f;
+    for (int group = 0; group < 8; ++group) {
+        const int scale_index = group / 2;
+        const float coeff = d * float((group & 1) ? (1 + 2 * (scales[scale_index] >> 4))
+                                                  : (1 + 2 * (scales[scale_index] & 0x0f))) * xs[group];
+        const uint8_t qh_byte = qh[group];
+        const uint8_t* group_qs = qs + group * 8;
+        const uint8_t* group_signs = signs + group * 4;
+        int32_t sum = 0;
+        for (int l = 0; l < 4; ++l) {
+            const auto* grid1 = reinterpret_cast<const uint8_t*>(&kIq3sGrid[
+                group_qs[2 * l + 0] | ((qh_byte << (8 - 2 * l)) & 256)]);
+            const auto* grid2 = reinterpret_cast<const uint8_t*>(&kIq3sGrid[
+                group_qs[2 * l + 1] | ((qh_byte << (7 - 2 * l)) & 256)]);
+            const uint8_t sign = group_signs[l];
+            const size_t base = size_t(group) * 32 + size_t(l) * 8;
+            for (int j = 0; j < 4; ++j) {
+                sum += grid1[j] * iq3_signed(kIq3SignBits[j], sign) * int32_t(x[base + j]);
+                sum += grid2[j] * iq3_signed(kIq3SignBits[j + 4], sign) * int32_t(x[base + j + 4]);
+            }
+        }
+        total += coeff * float(sum);
+    }
+    return total;
+}
+
+float dot_iq3xxs_block_int8(const uint8_t* p, const int8_t* x, const float* xs) {
+    const float d = fp16_to_float(u16(p));
+    const uint8_t* qs = p + 2;
+    const uint8_t* scales_and_signs = qs + 64;
+    float total = 0.0f;
+    for (int group = 0; group < 8; ++group) {
+        uint32_t aux32;
+        std::memcpy(&aux32, scales_and_signs + 4 * group, sizeof(aux32));
+        const float coeff = d * float(0.5f + float(aux32 >> 28)) * 0.5f * xs[group];
+        const uint8_t* group_qs = qs + group * 8;
+        int32_t sum = 0;
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t sign = kSignsIq2xs[(aux32 >> (7 * l)) & 127];
+            const auto* grid1 = reinterpret_cast<const uint8_t*>(&kIq3xxsGrid[group_qs[2 * l + 0]]);
+            const auto* grid2 = reinterpret_cast<const uint8_t*>(&kIq3xxsGrid[group_qs[2 * l + 1]]);
+            const size_t base = size_t(group) * 32 + size_t(l) * 8;
+            for (int j = 0; j < 4; ++j) {
+                sum += grid1[j] * iq3_signed(kIq3SignBits[j], sign) * int32_t(x[base + j]);
+                sum += grid2[j] * iq3_signed(kIq3SignBits[j + 4], sign) * int32_t(x[base + j + 4]);
+            }
+        }
+        total += coeff * float(sum);
+    }
+    return total;
 }
 float dot(const float* a, const float* b, size_t n) {
     // Independent accumulators allow vectorization without fast-math.
@@ -127,13 +252,73 @@ static void q8_0(const uint8_t* p, float* out) {
     for (size_t i = 0; i < 32; ++i) out[i] = d * float(qs[i]);
 }
 
+static void iq3_xxs(const uint8_t* p, float* y) {
+    const float d = fp16_to_float(u16(p));
+    const uint8_t* qs = p + 2;
+    const uint8_t* scales_and_signs = qs + 64;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        uint32_t aux32;
+        std::memcpy(&aux32, scales_and_signs + 4 * ib32, sizeof(aux32));
+        const float db = d * float(0.5f + float(aux32 >> 28)) * 0.5f;
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t signs = kSignsIq2xs[(aux32 >> (7 * l)) & 127];
+            const auto* grid1 = reinterpret_cast<const uint8_t*>(&kIq3xxsGrid[qs[2*l+0]]);
+            const auto* grid2 = reinterpret_cast<const uint8_t*>(&kIq3xxsGrid[qs[2*l+1]]);
+            for (int j = 0; j < 4; ++j) {
+                y[j+0] = db * float(grid1[j]) * (signs & (1u << (j+0)) ? -1.0f : 1.0f);
+                y[j+4] = db * float(grid2[j]) * (signs & (1u << (j+4)) ? -1.0f : 1.0f);
+            }
+            y += 8;
+        }
+        qs += 8;
+    }
+}
+
+static void iq3_s(const uint8_t* p, float* y) {
+    const float d = fp16_to_float(u16(p));
+    const uint8_t* qs = p + 2;
+    const uint8_t* qh = qs + 64;
+    const uint8_t* signs = qh + 8;
+    const uint8_t* scales = signs + 32;
+
+    for (int ib32 = 0; ib32 < 8; ib32 += 2) {
+        const float db1 = d * float(1 + 2 * (scales[ib32 / 2] & 0x0f));
+        const float db2 = d * float(1 + 2 * (scales[ib32 / 2] >> 4));
+        for (int l = 0; l < 4; ++l) {
+            const auto* grid1 = reinterpret_cast<const uint8_t*>(&kIq3sGrid[qs[2*l+0] | ((qh[0] << (8-2*l)) & 256)]);
+            const auto* grid2 = reinterpret_cast<const uint8_t*>(&kIq3sGrid[qs[2*l+1] | ((qh[0] << (7-2*l)) & 256)]);
+            for (int j = 0; j < 4; ++j) {
+                y[j+0] = db1 * float(grid1[j])   * (signs[l] & kIq3SignBits[j+0] ? -1.0f : 1.0f);
+                y[j+4] = db1 * float(grid2[j])   * (signs[l] & kIq3SignBits[j+4] ? -1.0f : 1.0f);
+            }
+            y += 8;
+        }
+        qs += 8;
+        signs += 4;
+        for (int l = 0; l < 4; ++l) {
+            const auto* grid1 = reinterpret_cast<const uint8_t*>(&kIq3sGrid[qs[2*l+0] | ((qh[1] << (8-2*l)) & 256)]);
+            const auto* grid2 = reinterpret_cast<const uint8_t*>(&kIq3sGrid[qs[2*l+1] | ((qh[1] << (7-2*l)) & 256)]);
+            for (int j = 0; j < 4; ++j) {
+                y[j+0] = db2 * float(grid1[j])   * (signs[l] & kIq3SignBits[j+0] ? -1.0f : 1.0f);
+                y[j+4] = db2 * float(grid2[j])   * (signs[l] & kIq3SignBits[j+4] ? -1.0f : 1.0f);
+            }
+            y += 8;
+        }
+        qh += 2;
+        qs += 8;
+        signs += 4;
+    }
+}
+
 void dequantize_block(uint32_t type, const uint8_t* p, float* out) {
     if (type == 8) q8_0(p, out);
     else if (type == 13) q5(p, out);
     else if (type == 23) iq4_xs(p, out);
+    else if (type == 21) iq3_s(p, out);
+    else if (type == 18) iq3_xxs(p, out);
     else if (type == 12) q4(p, out);
     else if (type == 14) q6(p, out);
-    else throw std::runtime_error("dequantize_block expects Q8_0, Q5_K, IQ4_XS, Q4_K or Q6_K");
+    else throw std::runtime_error("dequantize_block expects Q8_0, Q5_K, IQ3_XXS, IQ3_S, IQ4_XS, Q4_K or Q6_K");
 }
 void dequantize_row(const Tensor& t, size_t row, float* out) {
     const size_t n = size_t(t.shape.at(0));
@@ -156,6 +341,13 @@ float dot_row(const Tensor& t, size_t row, const float* x) {
         return sum;
     }
     if (t.type == 30) { float sum=0; for(size_t j=0;j<n;++j){ uint32_t bits=uint32_t(u16(p+j*2))<<16; float v; std::memcpy(&v,&bits,4); sum+=v*x[j]; } return sum; }
+    if (t.type == 21 || t.type == 18) {
+        float sum = 0.0f;
+        const size_t step = type_bytes(t.type);
+        for (size_t j = 0; j < n; j += 256, p += step)
+            sum += (t.type == 21 ? dot_iq3s_block(p, x + j) : dot_iq3xxs_block(p, x + j));
+        return sum;
+    }
     float sum = 0; alignas(64) float block[256];
     const size_t step = type_bytes(t.type);
     const size_t block_size = type_block_size(t.type);
@@ -232,6 +424,15 @@ float dot_row_int8_generic(const Tensor& t, size_t row, const int8_t* xq, const 
     }
     if(t.type==30) {
         for(size_t j=0;j<n;++j) { uint32_t bits=uint32_t(u16(p+j*2))<<16; float w; std::memcpy(&w,&bits,4); total += w*float(xq[j])*xs[j/32]; }
+        return total;
+    }
+    if (t.type == 21 || t.type == 18) {
+        const size_t step = type_bytes(t.type);
+        for (size_t j = 0; j < n; j += 256, p += step) {
+            const float* block_scales = xs + j / 32;
+            total += (t.type == 21 ? dot_iq3s_block_int8(p, xq + j, block_scales)
+                                   : dot_iq3xxs_block_int8(p, xq + j, block_scales));
+        }
         return total;
     }
     const size_t block_size=type_block_size(t.type), step=type_bytes(t.type);

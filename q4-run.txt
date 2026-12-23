@@ -1,0 +1,37 @@
+minicpm5_moe: 28 layers; hidden=2048; Q/KV heads=32/2; head_dim=128
+Loaded in 0.0461256 s; KV=14 MiB; threads=8
+
+Prefill 1/30
+Prefill 2/30
+Prefill 3/30
+Prefill 4/30
+Prefill 5/30
+Prefill 6/30
+Prefill 7/30
+Prefill 8/30
+Prefill 9/30
+Prefill 10/30
+Prefill 11/30
+Prefill 12/30
+Prefill 13/30
+Prefill 14/30
+Prefill 15/30
+Prefill 16/30
+Prefill 17/30
+Prefill 18/30
+Prefill 19/30
+Prefill 20/30
+Prefill 21/30
+Prefill 22/30
+Prefill 23/30
+Prefill 24/30
+Prefill 25/30
+Prefill 26/30
+Prefill 27/30
+Prefill 28/30
+Prefill 29/30
+Prefill 30/30 (7.55189 s)
+ “ “ “ “ “ “ “ “
+Prompt: 30 tokens, 3.97252 tok/s
+Generated: 16 tokens; stop=max-tokens
+Decode: 15 forward steps in 3.74934 s, 4.00071 tok/s

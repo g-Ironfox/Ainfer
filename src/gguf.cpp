@@ -128,13 +128,13 @@ bool Value::boolean() const { if (auto p = std::get_if<bool>(&data)) return *p; 
 const std::string& Value::text() const { if (auto p = std::get_if<std::string>(&data)) return *p; fail("expected string metadata"); }
 const Value::Array& Value::array() const { if (auto p = std::get_if<Array>(&data)) return *p; fail("expected array metadata"); }
 size_t type_block_size(uint32_t t) {
-    switch (t) { case 0: case 1: return 1; case 8: return 32; case 12: case 13: case 14: case 23: return 256; case 30: return 1; default: fail("unsupported tensor type " + std::to_string(t)); }
+    switch (t) { case 0: case 1: return 1; case 8: return 32; case 12: case 13: case 14: case 18: case 21: case 23: return 256; case 30: return 1; default: fail("unsupported tensor type " + std::to_string(t)); }
 }
 size_t type_bytes(uint32_t t) {
-    switch (t) { case 0: return 4; case 1: return 2; case 8: return 34; case 12: return 144; case 13: return 176; case 14: return 210; case 23: return 136; case 30: return 2; default: fail("unsupported tensor type " + std::to_string(t)); }
+    switch (t) { case 0: return 4; case 1: return 2; case 8: return 34; case 12: return 144; case 13: return 176; case 14: return 210; case 18: return 98; case 21: return 110; case 23: return 136; case 30: return 2; default: fail("unsupported tensor type " + std::to_string(t)); }
 }
 std::string type_name(uint32_t t) {
-    switch (t) { case 0: return "F32"; case 1: return "F16"; case 8: return "Q8_0"; case 13: return "Q5_K"; case 23: return "IQ4_XS"; case 30: return "BF16"; case 12: return "Q4_K"; case 14: return "Q6_K"; default: return "unknown"; }
+    switch (t) { case 0: return "F32"; case 1: return "F16"; case 8: return "Q8_0"; case 13: return "Q5_K"; case 18: return "IQ3_XXS"; case 21: return "IQ3_S"; case 23: return "IQ4_XS"; case 30: return "BF16"; case 12: return "Q4_K"; case 14: return "Q6_K"; default: return "unknown"; }
 }
 size_t Tensor::elements() const { size_t n = 1; for (auto d : shape) n = checked_mul(n, size_t(d)); return n; }
 size_t Tensor::row_bytes() const {

@@ -1,0 +1,2 @@
+minicpm5_moe: 28 layers; hidden=2048; Q/KV heads=32/2; head_dim=128
+Loaded in 0.09946 s; KV=14 MiB; threads=8
