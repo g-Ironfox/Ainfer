@@ -216,9 +216,37 @@ int32_t dot_u8_i8_32(const uint8_t* a, const int8_t* b) {
 int32_t sum_i8_32(const int8_t* x) {int32_t s=0;for(int i=0;i<32;++i)s+=x[i];return s;}
 int32_t sum_i8_16(const int8_t* x) {int32_t s=0;for(int i=0;i<16;++i)s+=x[i];return s;}
 }
+float dot_row_int8_generic(const Tensor& t, size_t row, const int8_t* xq, const float* xs) {
+    const size_t n=size_t(t.shape.at(0));
+    if(row>=t.elements()/n) throw std::out_of_range("tensor row");
+    const uint8_t* p=t.data+row*t.row_bytes();
+    float total=0.0f;
+    if(t.type==0) {
+        const auto* w=reinterpret_cast<const float*>(p);
+        for(size_t j=0;j<n;++j) total += w[j]*float(xq[j])*xs[j/32];
+        return total;
+    }
+    if(t.type==1) {
+        for(size_t j=0;j<n;++j) total += fp16_to_float(u16(p+j*2))*float(xq[j])*xs[j/32];
+        return total;
+    }
+    if(t.type==30) {
+        for(size_t j=0;j<n;++j) { uint32_t bits=uint32_t(u16(p+j*2))<<16; float w; std::memcpy(&w,&bits,4); total += w*float(xq[j])*xs[j/32]; }
+        return total;
+    }
+    const size_t block_size=type_block_size(t.type), step=type_bytes(t.type);
+    alignas(64) float block[256];
+    for(size_t j=0;j<n;j+=block_size,p+=step) {
+        dequantize_block(t.type,p,block);
+        for(size_t k=0;k<block_size;++k) total += block[k]*float(xq[j+k])*xs[(j+k)/32];
+    }
+    return total;
+}
+
 #if defined(__AVXVNNI__)
 namespace {
 float dot_row_int8_vnni(const Tensor& t,size_t row,const int8_t* xq,const float* xs,const int32_t* sum16) {
+    if(t.type!=12 && t.type!=14) return dot_row_int8_generic(t,row,xq,xs);
     const size_t n=size_t(t.shape.at(0));
     if(row>=t.elements()/n)throw std::out_of_range("tensor row");
     if(t.type!=12 && t.type!=14)throw std::invalid_argument("dot_row_int8 expects Q4_K or Q6_K");
@@ -304,7 +332,7 @@ float dot_row_int8(const Tensor& t,size_t row,const int8_t* xq,const float* xs,c
     return dot_row_int8_vnni(t,row,xq,xs,sum16);
 #else
     const size_t n=size_t(t.shape.at(0));if(row>=t.elements()/n)throw std::out_of_range("tensor row");
-    if(t.type!=12 && t.type!=14) throw std::invalid_argument("dot_row_int8 expects Q4_K or Q6_K");
+    if(t.type!=12 && t.type!=14) return dot_row_int8_generic(t,row,xq,xs);
     const size_t blocks=n/256; const uint8_t* p=t.data+row*t.row_bytes();
     // Two independent accumulators shorten the floating-point dependency chain.
     float total0=0.0f, total1=0.0f;

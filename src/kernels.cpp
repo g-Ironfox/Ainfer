@@ -88,7 +88,7 @@ void quantize_int8(std::span<const float> input,std::span<int8_t> quantized,std:
 void matvec_int8_quantized(const Tensor& w,std::span<const int8_t> quantized,std::span<const float> scales,
                            std::span<const int32_t> sum16,std::span<float> output,ThreadPool& pool) {
     if(w.shape.size()!=2 || w.shape[0]!=quantized.size() || w.shape[1]!=output.size() || quantized.size()%32 || scales.size()<quantized.size()/32)throw std::invalid_argument("INT8 matvec shape mismatch: "+w.name);
-    if(w.type!=12 && w.type!=14)throw std::invalid_argument("INT8 matvec expects quantized weight: "+w.name);
+    if(w.type!=0 && w.type!=1 && w.type!=8 && w.type!=12 && w.type!=13 && w.type!=14 && w.type!=23 && w.type!=30)throw std::invalid_argument("INT8 matvec weight type is unsupported: "+w.name);
     if(!sum16.empty() && sum16.size() < quantized.size()/16) throw std::invalid_argument("INT8 activation sum shape mismatch");
     pool.parallel_for(output.size(),[&](size_t b,size_t e){for(size_t r=b;r<e;++r)output[r]=dot_row_int8(w,r,quantized.data(),scales.data(),sum16.empty()?nullptr:sum16.data());});
 }

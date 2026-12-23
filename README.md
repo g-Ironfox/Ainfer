@@ -4,8 +4,8 @@
 
 ## 当前支持
 
-- GGUF v2/v3 检查：显示架构、张量名称/形状/量化类型和参数量。检查和推理是分开的；`--inspect` 可用于非 Nanbeige 架构，但文件中的张量量化类型仍须属于当前解析器支持的范围（F32、F16、Q4_K、Q6_K）。`--inspect` 成功不代表可运行推理。
-- 推理支持：Nanbeige、Qwen3.5 text-only 和 MiniCPM5-MoE 架构。MiniCPM5 管线实现标准 GQA/RoPE、q-gate attention、首层 dense SwiGLU、后续 grouped top-k MoE（16/160 experts）和 shared expert；支持 GGUF F32、F16、BF16、Q8_0、Q4_K、Q5_K、Q6_K、IQ4_XS 张量。Qwen3.5 当前使用独立的混合 DeltaNet/full-attention 管线，支持实验性 INT8 matvec；暂不支持图像输入。
+- GGUF v2/v3 检查：显示架构、张量名称/形状/量化类型和参数量。检查和推理是分开的；`--inspect` 可用于非 Nanbeige 架构，但文件中的张量量化类型仍须属于当前解析器支持的范围（F32、F16、BF16、Q8_0、Q4_K、Q5_K、Q6_K、IQ4_XS）。`--inspect` 成功不代表可运行推理。
+- 推理支持：Nanbeige、Qwen3.5 text-only 和 MiniCPM5-MoE 架构。MiniCPM5 管线实现标准 GQA/RoPE、q-gate attention、首层 dense SwiGLU、后续 grouped top-k MoE（16/160 experts）和 shared expert；支持 GGUF F32、F16、BF16、Q8_0、Q4_K、Q5_K、Q6_K、IQ4_XS 张量。Qwen3.5 和 MiniCPM5 支持实验性 INT8 matvec；暂不支持图像输入。
 - Nanbeige 架构：22 个物理层、`num_loops=2`、GQA、RMSNorm、RoPE、SwiGLU、因果 Attention、每个逻辑层独立 KV Cache。
 - GGUF 里的 llama SentencePiece tokenizer：UTF-8、metaspace、byte fallback、控制 token。
 - 贪心和温度采样、聊天模板的单轮 user prompt、CSV 激活 trace。
@@ -55,6 +55,12 @@ Nanbeige4.3-3B-Uncensored-Q4_K_M.gguf
 
 为了方便断点调试，先用 `--raw --prompt "1+1=" --ctx 32 --max-tokens 4`。聊天模板本身超过 32 个 token，聊天模式请使用至少 `--ctx 128`。这个实现会把量化权重保持在内存映射中，只把当前算子所需的一行解量化到临时缓冲区。KV Cache 是 FP32，Nanbeige 这个模型在 context 512 时约占 176 MiB；模型权重的内存占用由 Windows 文件映射按需分页决定。
 
+MiniCPM5 还可以用 `--demand-paging` 在每个 Transformer 层结束后主动回收当前工作集中的干净模型页；下一层访问权重时再由文件映射缺页加载。它不会减少 9.1 GB GGUF 的虚拟映射大小，但能降低长时间推理的驻留工作集，代价是可能增加缺页和运行时间：
+
+```powershell
+.\build\ainfer.exe --model .\MiniCPM5-15B-A2.5B-abliterated-FIT-Q4_K_M.gguf --raw --prompt "1+1=" --ctx 256 --max-tokens 32 --threads 8 --demand-paging
+```
+
 ## 实验性 INT8 矩阵路径
 
 可以用 `--int8-matvec` 开启实验内核：GGUF 中的 Q4_K/Q6_K 文件格式保持不变，FP32 激活按 32 个元素动态量化为 INT8，使用 AVX-512 VNNI / AVX-VNNI / AVX2 回退路径做字节点积，再应用量化 scale 和 zero-point 修正。它不是把 Q6_K 有损转换成 INT4。
@@ -63,7 +69,7 @@ Nanbeige4.3-3B-Uncensored-Q4_K_M.gguf
 .\build\ainfer.exe --raw --prompt "1+1=" --max-tokens 4 --ctx 32 --threads 8 --int8-matvec
 ```
 
-这是速度实验选项，不默认开启。它会引入激活量化误差；当前实际模型首 token 的最大 logits 绝对误差约为 0.33，最终输出在短样本中与 FP32 路径一致；INT8 workspace 会在对应 pipeline 内复用，Q/K/V 和 gate/up 等共享输入的 projection 使用 fused INT8 路径。应以更长 prompt、不同任务和生成质量测试为准。详细口径见 [docs/int8-matvec.md](docs/int8-matvec.md)。
+这是速度实验选项，不默认开启。它会引入激活量化误差；当前 Qwen3.5 路径支持 fused INT8 projection，MiniCPM5 路径也会复用 INT8 workspace，并覆盖 Q8_0、Q4_K、Q5_K、Q6_K、IQ4_XS、BF16 和 F32/F16 权重的矩阵乘法。应以更长 prompt、不同任务和生成质量测试为准。详细口径见 [docs/int8-matvec.md](docs/int8-matvec.md)。
 
 要判断计算吞吐还是内存带宽，可运行 [tools/roofline-benchmark.ps1](tools/roofline-benchmark.ps1) 做 1/2/4/8/16 线程扩展性实验；本机结果见 [build/roofline-benchmark.md](build/roofline-benchmark.md)。
 

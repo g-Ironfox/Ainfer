@@ -37,6 +37,7 @@ struct Options {
     double temperature=0;
     uint32_t seed=42;
     bool inspect=false, tokenize=false, raw=false, thinking=false, show_special=false, int8_matvec=false, no_batched_prefill=false;
+    bool demand_paging=false;
 };
 void help() {
     std::cout<<R"(Ainfer: standalone C++20 Nanbeige CPU inference
@@ -60,6 +61,7 @@ Usage: ainfer [options]
   --explain-position N  Expand only this absolute token position (0-based)
   --profile PREFIX   Memory/time/I/O report: PREFIX.md / .steps.csv / .summary.csv
   --int8-matvec      Experimental INT8 activation / integer dot path
+  --demand-paging    Trim clean model pages after each MiniCPM5 layer
   --no-batched-prefill  Disable batched INT8 prompt path (benchmark/reference)
   --int8-rows-per-tile N  INT8 fused row tile: 2 or 4 (default: 2)
   --help             Show this help
@@ -97,6 +99,7 @@ Options parse(int argc,char** argv) {
         else if (key=="--tokenize") o.tokenize=true;
         else if (key=="--raw") o.raw=true;
         else if (key=="--int8-matvec") o.int8_matvec=true;
+        else if (key=="--demand-paging") o.demand_paging=true;
         else if (key=="--no-batched-prefill") o.no_batched_prefill=true;
         else if (key=="--thinking") o.thinking=true;
         else if (key=="--show-special") o.show_special=true;
@@ -194,9 +197,10 @@ int run(int argc,char** argv) {
     }
     if (tokens.empty() || tokens.size()+o.max_tokens>o.context) throw std::invalid_argument("prompt tokens + max-tokens exceeds --ctx (prompt="+std::to_string(tokens.size())+")");
     model.set_profile(profile.get());
-    model.configure(PipelineOptions{o.int8_matvec,o.int8_rows_per_tile});
+    model.configure(PipelineOptions{o.int8_matvec,o.int8_rows_per_tile,o.demand_paging});
     if(profile) {
         profile->note(std::string("matvec_path=")+(o.int8_matvec?"experimental-int8":"fp32-reference")+" int8_rows_per_tile="+std::to_string(o.int8_rows_per_tile));
+        profile->note(std::string("demand_paging=")+(o.demand_paging?("requested"+std::string(profile?" (disabled while profiling)":"")):"disabled"));
         profile->note("model="+o.model.filename().string()+" context="+std::to_string(o.context)+" threads="+std::to_string(o.threads)+" prompt_tokens="+std::to_string(tokens.size())+" max_tokens="+std::to_string(o.max_tokens));
         profile->note("OS cache state was not flushed; this run is not a guaranteed cold-disk benchmark.");
         if(explain || !o.trace.empty())profile->note("explain/trace is also enabled; its output and diagnostic accesses can contaminate timings and I/O.");

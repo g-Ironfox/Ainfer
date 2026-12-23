@@ -17,6 +17,9 @@ public:
     MappedFile& operator=(const MappedFile&) = delete;
     const uint8_t* data() const { return data_; }
     size_t size() const { return size_; }
+    // Drop currently resident pages while keeping the mapping valid. Subsequent
+    // accesses fault the file pages back in on demand.
+    void trim_resident_pages() const;
 private:
     const uint8_t* data_ = nullptr;
     size_t size_ = 0;
@@ -59,6 +62,7 @@ public:
     const std::unordered_map<std::string, Tensor>& tensors() const { return tensors_; }
     size_t file_bytes() const { return file_.size(); }
     uint32_t version() const { return version_; }
+    void trim_resident_pages() const { file_.trim_resident_pages(); }
 private:
     MappedFile file_;
     uint32_t version_ = 0;

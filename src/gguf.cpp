@@ -9,6 +9,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -93,6 +94,20 @@ MappedFile::~MappedFile() {
 #else
     if (data_) munmap(const_cast<uint8_t*>(data_), size_);
     if (fd_ >= 0) close(fd_);
+#endif
+}
+void MappedFile::trim_resident_pages() const {
+    if (!data_ || !size_) return;
+#ifdef _WIN32
+    // Windows does not expose a reliable MADV_DONTNEED equivalent for a
+    // read-only file mapping. EmptyWorkingSet asks the memory manager to trim
+    // discardable pages; the mapping remains valid and pages are faulted back
+    // in by the next tensor access.
+    EmptyWorkingSet(GetCurrentProcess());
+#else
+    // This is advisory for a file-backed private mapping. It preserves the
+    // virtual mapping while allowing the kernel to evict clean model pages.
+    madvise(const_cast<uint8_t*>(data_), size_, MADV_DONTNEED);
 #endif
 }
 uint64_t Value::unsigned_value() const {

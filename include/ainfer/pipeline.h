@@ -16,6 +16,7 @@ struct PipelineInfo {
 struct PipelineOptions {
     bool int8_matvec = false;
     size_t int8_rows_per_tile = 2;
+    bool demand_paging = false;
 };
 enum class PipelineFamily { nanbeige, qwen35, minicpm5_moe, unsupported };
 PipelineFamily detect_pipeline_family(const Gguf& file);
