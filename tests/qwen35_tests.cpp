@@ -52,7 +52,18 @@ int main(int argc,char**argv){
         for(int token:arithmetic)int8_logits=int8_model->forward(token);
         const auto int8_predicted=std::distance(int8_logits.begin(),std::max_element(int8_logits.begin(),int8_logits.end()));
         if(int8_predicted!=tokenizer.id("4"))throw std::runtime_error("Qwen INT8 arithmetic sentinel mismatch");
-        std::cout<<"Qwen3.5 text pipeline smoke test passed: tokenizer, factory, one-step logits, reset\n";
+        const auto int8_sequential_logits=int8_logits;
+        int8_model->reset();
+        const auto& int8_batch_logits=int8_model->forward_batch(arithmetic);
+        if(int8_model->position()!=arithmetic.size() || int8_batch_logits.size()!=int8_sequential_logits.size())
+            throw std::runtime_error("Qwen INT8 batch prefill state/logit shape mismatch");
+        float int8_batch_max_diff=0.0f;
+        for(size_t i=0;i<int8_batch_logits.size();++i) {
+            if(!std::isfinite(int8_batch_logits[i])) throw std::runtime_error("non-finite Qwen INT8 batch logits");
+            int8_batch_max_diff=std::max(int8_batch_max_diff,std::abs(int8_batch_logits[i]-int8_sequential_logits[i]));
+        }
+        if(int8_batch_max_diff>1.0e-4f) throw std::runtime_error("Qwen INT8 batch prefill max logit diff="+std::to_string(int8_batch_max_diff));
+        std::cout<<"Qwen3.5 text pipeline smoke test passed: tokenizer, factory, one-step logits, reset, batch prefill\n";
         return 0;
     }catch(const std::exception&e){std::cerr<<"FAILED: "<<e.what()<<'\n';return 1;}
 }

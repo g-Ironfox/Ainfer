@@ -225,17 +225,206 @@ void Qwen35Pipeline::trace(const char* stage,size_t layer,std::span<const float>
     trace_<<'\n';
 }
 const std::vector<float>& Qwen35Pipeline::forward_batch(std::span<const int> tokens) {
+    constexpr size_t tile=16;
     if(tokens.empty()) throw std::invalid_argument("Qwen3.5 batch prefill requires at least one token");
     if(tokens.size()>context_-position_) throw std::out_of_range("batched prefill exceeds context");
-    // Validate the entire request before mutating recurrent state or KV caches.
     for(int token:tokens)
         if(token<0 || size_t(token)>=cfg_.vocab) throw std::out_of_range("input token");
-    // DeltaNet blocks carry recurrent state from one token to the next. Until
-    // their recurrent scan is batched, stream the batch through the same token
-    // pipeline; this keeps mixed DeltaNet/full-attention semantics exact while
-    // allowing callers to use the common batch-prefill API.
-    for(size_t i=0;i<tokens.size();++i)
-        forward(tokens[i],i+1==tokens.size());
+    if(profile_ || explain_ || trace_.is_open())
+        throw std::logic_error("Qwen3.5 batch prefill does not support diagnostics");
+
+    const size_t batch_total=tokens.size(), hidden=cfg_.hidden;
+    const size_t qwidth=cfg_.heads*cfg_.head_dim, kvwidth=cfg_.kv_heads*cfg_.head_dim;
+    const size_t ff=cfg_.intermediate, key_width=cfg_.ssm_group_count*cfg_.ssm_state_size;
+    const size_t value_heads=cfg_.ssm_inner_size/cfg_.ssm_state_size;
+    const size_t ssm_total=2*key_width+cfg_.ssm_inner_size;
+    const size_t max_width=std::max({hidden,qwidth,kvwidth,ff,cfg_.ssm_inner_size,ssm_total});
+    const size_t max_batch=std::min(tile,batch_total);
+    std::vector<float> states(batch_total*hidden),next_states(batch_total*hidden);
+    std::vector<float> normalized(max_batch*hidden),qg(max_batch*2*qwidth),q(max_batch*qwidth);
+    std::vector<float> k(max_batch*kvwidth),v(max_batch*kvwidth),attn(max_batch*qwidth);
+    std::vector<float> projected(max_batch*hidden),gate(max_batch*ff),up(max_batch*ff);
+    std::vector<float> ssm_qkv(max_batch*ssm_total),ssm_z(max_batch*cfg_.ssm_inner_size);
+    std::vector<float> ssm_alpha(max_batch*value_heads),ssm_beta(max_batch*value_heads);
+    std::vector<float> ssm_activated(max_batch*ssm_total),ssm_y(max_batch*cfg_.ssm_inner_size);
+    std::vector<float> predicted(value_heads*cfg_.ssm_state_size),delta(value_heads*cfg_.ssm_state_size);
+    std::vector<int8_t> quantized(max_batch*max_width);
+    std::vector<float> scales(max_batch*((max_width+31)/32));
+    std::vector<int32_t> sums(max_batch*((max_width+15)/16));
+    for(size_t b=0;b<batch_total;++b)
+        dequantize_row(*embedding_,size_t(tokens[b]),states.data()+b*hidden);
+
+    auto project_batch=[&](std::span<const BatchMatVecOutput> tasks,
+                           std::span<const float> input,size_t width,size_t batch) {
+        bool supported=int8_matvec_&&width%256==0;
+        for(const auto& task:tasks)
+            supported=supported&&task.weight&&(task.weight->type==12||task.weight->type==14);
+        if(!supported) {
+            for(size_t b=0;b<batch;++b) {
+                std::array<MatVecOutput,4> one{};
+                if(tasks.size()>one.size()) throw std::logic_error("too many Qwen3.5 batch projections");
+                for(size_t t=0;t<tasks.size();++t) {
+                    const size_t rows=tasks[t].weight->shape.at(1);
+                    one[t]={tasks[t].weight,tasks[t].output.subspan(b*rows,rows)};
+                }
+                project_fused(std::span<const MatVecOutput>(one.data(),tasks.size()),input.subspan(b*width,width));
+            }
+            return;
+        }
+        const size_t scale_stride=width/32,sum_stride=width/16;
+        for(size_t b=0;b<batch;++b)
+            quantize_int8(input.subspan(b*width,width),
+                std::span<int8_t>(quantized.data()+b*width,width),
+                std::span<float>(scales.data()+b*scale_stride,scale_stride),
+                std::span<int32_t>(sums.data()+b*sum_stride,sum_stride));
+        matmul_int8_quantized_batch_fused(tasks,batch,width,
+            std::span<const int8_t>(quantized.data(),batch*width),
+            std::span<const float>(scales.data(),batch*scale_stride),
+            std::span<const int32_t>(sums.data(),batch*sum_stride),pool_);
+    };
+
+    for(size_t li=0;li<layers_.size();++li) {
+        auto& layer=layers_[li];
+        for(size_t first=0;first<batch_total;first+=tile) {
+            const size_t count=std::min(tile,batch_total-first);
+            const size_t abs_first=position_+first;
+            auto state_in=std::span<const float>(states.data()+first*hidden,count*hidden);
+            auto norm_out=std::span<float>(normalized.data(),count*hidden);
+            for(size_t b=0;b<count;++b)
+                rms(state_in.subspan(b*hidden,hidden),layer.attn_w,cfg_.eps,norm_out.subspan(b*hidden,hidden));
+            auto state_out=std::span<float>(next_states.data()+first*hidden,count*hidden);
+            if(layer.linear) {
+                std::array<BatchMatVecOutput,4> tasks{{
+                    {layer.qkv,std::span<float>(ssm_qkv.data(),count*ssm_total)},
+                    {layer.gate,std::span<float>(ssm_z.data(),count*cfg_.ssm_inner_size)},
+                    {layer.alpha,std::span<float>(ssm_alpha.data(),count*value_heads)},
+                    {layer.beta,std::span<float>(ssm_beta.data(),count*value_heads)}}};
+                project_batch(tasks,norm_out,hidden,count);
+                const size_t history=cfg_.ssm_conv_kernel-1;
+                const float* convw=reinterpret_cast<const float*>(layer.conv->data);
+                for(size_t b=0;b<count;++b) {
+                    const float* raw=ssm_qkv.data()+b*ssm_total;
+                    float* activated=ssm_activated.data()+b*ssm_total;
+                    for(size_t c=0;c<ssm_total;++c) {
+                        float sum=0.0f;
+                        float* hist=layer.conv_history.data()+c*history;
+                        for(size_t tap=0;tap<history;++tap) sum+=hist[tap]*convw[c*cfg_.ssm_conv_kernel+tap];
+                        sum+=raw[c]*convw[c*cfg_.ssm_conv_kernel+history];
+                        activated[c]=silu(sum);
+                        for(size_t tap=0;tap+1<history;++tap) hist[tap]=hist[tap+1];
+                        hist[history-1]=raw[c];
+                    }
+                    auto qb=std::span<float>(activated,key_width);
+                    auto kb=std::span<float>(activated+key_width,key_width);
+                    auto vb=std::span<float>(activated+2*key_width,cfg_.ssm_inner_size);
+                    unit_norm(qb,cfg_.ssm_group_count,cfg_.ssm_state_size,cfg_.eps);
+                    unit_norm(kb,cfg_.ssm_group_count,cfg_.ssm_state_size,cfg_.eps);
+                    const float qscale=1.0f/std::sqrt(float(cfg_.ssm_state_size));
+                    for(float& value:qb)value*=qscale;
+                    const float* alog=reinterpret_cast<const float*>(layer.a_log->data);
+                    const float* dt=reinterpret_cast<const float*>(layer.dt_bias->data);
+                    float* y=ssm_y.data()+b*cfg_.ssm_inner_size;
+                    const float* z=ssm_z.data()+b*cfg_.ssm_inner_size;
+                    for(size_t vh=0;vh<value_heads;++vh) {
+                        const size_t kh=vh%cfg_.ssm_group_count;
+                        const float decay=std::exp(alog[vh]*softplus(ssm_alpha[b*value_heads+vh]+dt[vh]));
+                        const float beta=sigmoid(ssm_beta[b*value_heads+vh]);
+                        float* state=layer.recurrent.data()+vh*cfg_.ssm_state_size*cfg_.ssm_state_size;
+                        const float* khvec=kb.data()+kh*cfg_.ssm_state_size;
+                        const float* qhvec=qb.data()+kh*cfg_.ssm_state_size;
+                        const float* vhvec=vb.data()+vh*cfg_.ssm_state_size;
+                        for(size_t value=0;value<cfg_.ssm_state_size;++value) {
+                            float prediction=0.0f;
+                            for(size_t key=0;key<cfg_.ssm_state_size;++key) {
+                                float& sv=state[value*cfg_.ssm_state_size+key];
+                                sv*=decay; prediction+=sv*khvec[key];
+                            }
+                            predicted[vh*cfg_.ssm_state_size+value]=prediction;
+                            delta[vh*cfg_.ssm_state_size+value]=(vhvec[value]-prediction)*beta;
+                        }
+                        for(size_t value=0;value<cfg_.ssm_state_size;++value) {
+                            const size_t row=value*cfg_.ssm_state_size;
+                            const float update=delta[vh*cfg_.ssm_state_size+value];
+                            float result=0.0f;
+                            for(size_t key=0;key<cfg_.ssm_state_size;++key) {
+                                float& sv=state[row+key]; sv+=update*khvec[key]; result+=sv*qhvec[key];
+                            }
+                            y[vh*cfg_.ssm_state_size+value]=result;
+                        }
+                        double ss=0.0;
+                        for(size_t j=0;j<cfg_.ssm_state_size;++j) ss+=double(y[vh*cfg_.ssm_state_size+j])*y[vh*cfg_.ssm_state_size+j];
+                        const float scale=1.0f/std::sqrt(float(ss/double(cfg_.ssm_state_size))+cfg_.eps);
+                        for(size_t j=0;j<cfg_.ssm_state_size;++j) {
+                            const size_t ix=vh*cfg_.ssm_state_size+j;
+                            y[ix]=y[ix]*scale*layer.ssm_norm_w[j]*silu(z[ix]);
+                        }
+                    }
+                }
+                std::array<BatchMatVecOutput,1> out_task{{
+                    {layer.ssm_out,std::span<float>(projected.data(),count*hidden)}}};
+                project_batch(out_task,std::span<const float>(ssm_y.data(),count*cfg_.ssm_inner_size),cfg_.ssm_inner_size,count);
+            } else {
+                std::array<BatchMatVecOutput,3> tasks{{
+                    {layer.q,std::span<float>(qg.data(),count*2*qwidth)},
+                    {layer.k,std::span<float>(k.data(),count*kvwidth)},
+                    {layer.v,std::span<float>(v.data(),count*kvwidth)}}};
+                project_batch(tasks,norm_out,hidden,count);
+                for(size_t b=0;b<count;++b) {
+                    float* qb=q.data()+b*qwidth;
+                    float* kb=k.data()+b*kvwidth;
+                    const float* qgb=qg.data()+b*2*qwidth;
+                    for(size_t h=0;h<cfg_.heads;++h) {
+                        float* head=qb+h*cfg_.head_dim;
+                        std::copy_n(qgb+h*2*cfg_.head_dim,cfg_.head_dim,head);
+                        rms(std::span<const float>(head,cfg_.head_dim),layer.q_norm_w,cfg_.eps,std::span<float>(head,cfg_.head_dim));
+                    }
+                    for(size_t h=0;h<cfg_.kv_heads;++h) {
+                        float* head=kb+h*cfg_.head_dim;
+                        rms(std::span<const float>(head,cfg_.head_dim),layer.k_norm_w,cfg_.eps,std::span<float>(head,cfg_.head_dim));
+                    }
+                    const auto cos=std::span<const float>(rope_cos_.data()+(abs_first+b)*(cfg_.rope_dim/2),cfg_.rope_dim/2);
+                    const auto sin=std::span<const float>(rope_sin_.data()+(abs_first+b)*(cfg_.rope_dim/2),cfg_.rope_dim/2);
+                    rotate_qwen(std::span<float>(qb,qwidth),cfg_.heads,cfg_.head_dim,cfg_.rope_dim,cos,sin);
+                    rotate_qwen(std::span<float>(kb,kvwidth),cfg_.kv_heads,cfg_.head_dim,cfg_.rope_dim,cos,sin);
+                    std::copy_n(kb,kvwidth,layer.keys.data()+(abs_first+b)*kvwidth);
+                    std::copy_n(v.data()+b*kvwidth,kvwidth,layer.values.data()+(abs_first+b)*kvwidth);
+                }
+                for(size_t b=0;b<count;++b) {
+                    const size_t live=(abs_first+b+1)*kvwidth;
+                    attention(std::span<const float>(q.data()+b*qwidth,qwidth),
+                        std::span<const float>(layer.keys.data(),live),std::span<const float>(layer.values.data(),live),
+                        cfg_.heads,cfg_.kv_heads,cfg_.head_dim,abs_first+b+1,
+                        std::span<float>(attn.data()+b*qwidth,qwidth),pool_);
+                    const float* qgb=qg.data()+b*2*qwidth;
+                    for(size_t h=0;h<cfg_.heads;++h)for(size_t j=0;j<cfg_.head_dim;++j) {
+                        const size_t ix=h*cfg_.head_dim+j;
+                        attn[b*qwidth+ix]*=sigmoid(qgb[h*2*cfg_.head_dim+cfg_.head_dim+j]);
+                    }
+                }
+                std::array<BatchMatVecOutput,1> out_task{{
+                    {layer.o,std::span<float>(projected.data(),count*hidden)}}};
+                project_batch(out_task,std::span<const float>(attn.data(),count*qwidth),qwidth,count);
+            }
+            for(size_t i=0;i<count*hidden;++i) state_out[i]=state_in[i]+projected[i];
+            for(size_t b=0;b<count;++b)
+                rms(std::span<const float>(state_out.data()+b*hidden,hidden),layer.post_w,cfg_.eps,norm_out.subspan(b*hidden,hidden));
+            std::array<BatchMatVecOutput,2> gu_tasks{{
+                {layer.ffn_gate,std::span<float>(gate.data(),count*ff)},
+                {layer.ffn_up,std::span<float>(up.data(),count*ff)}}};
+            project_batch(gu_tasks,norm_out,hidden,count);
+            for(size_t i=0;i<count*ff;++i) gate[i]=silu(gate[i])*up[i];
+            std::array<BatchMatVecOutput,1> down_task{{
+                {layer.ffn_down,std::span<float>(projected.data(),count*hidden)}}};
+            project_batch(down_task,std::span<const float>(gate.data(),count*ff),ff,count);
+            for(size_t i=0;i<count*hidden;++i) state_out[i]+=projected[i];
+        }
+        states.swap(next_states);
+    }
+    const float* final_state=states.data()+(batch_total-1)*hidden;
+    rms(std::span<const float>(final_state,hidden),output_norm_,cfg_.eps,norm_);
+    project(*output_,norm_,logits_);
+    for(float value:logits_) if(!std::isfinite(value)) throw std::runtime_error("non-finite Qwen3.5 logits");
+    position_+=batch_total;
     return logits_;
 }
 const std::vector<float>& Qwen35Pipeline::forward(int token,bool compute_logits) {
