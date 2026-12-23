@@ -24,6 +24,7 @@ std::vector<float> norm_weight(const Gguf& f,const std::string& name,size_t n) {
 }
 float sigmoid(float x) { return 1.0f/(1.0f+std::exp(-x)); }
 float silu(float x) { return x*sigmoid(x); }
+float softplus(float x) { return x>20.0f ? x : std::log1p(std::exp(x)); }
 void rms(std::span<const float> x,std::span<const float> w,float eps,std::span<float> out) {
     double sum=0; for(float a:x) sum+=double(a)*a;
     const float scale=1.0f/std::sqrt(float(sum/double(x.size()))+eps);
@@ -31,19 +32,21 @@ void rms(std::span<const float> x,std::span<const float> w,float eps,std::span<f
 }
 void rotate_qwen(std::span<float> x,size_t heads,size_t dim,size_t rotary,size_t pos,double base) {
     if(x.size()!=heads*dim || rotary>dim || rotary%2)throw std::invalid_argument("Qwen3.5 RoPE shape mismatch");
-    const size_t half=rotary/2;
-    for(size_t h=0;h<heads;++h)for(size_t i=0;i<half;++i) {
-        const double angle=double(pos)*std::pow(base,-double(i)/double(half));
+    // GGML RoPE uses the interleaved pair layout: (0,1), (2,3), ... .
+    // Qwen3.5's full-attention path uses the same layout.
+    for(size_t h=0;h<heads;++h)for(size_t j=0;j<rotary;j+=2) {
+        const double angle=double(pos)*std::pow(base,-double(j)/double(rotary));
         const float c=float(std::cos(angle)),s=float(std::sin(angle));
-        const float a=x[h*dim+i],b=x[h*dim+i+half];
-        x[h*dim+i]=a*c-b*s; x[h*dim+i+half]=a*s+b*c;
+        const size_t i=h*dim+j;
+        const float a=x[i],b=x[i+1];
+        x[i]=a*c-b*s; x[i+1]=a*s+b*c;
     }
 }
-void unit_norm(std::span<float> x,size_t heads,size_t width) {
+void unit_norm(std::span<float> x,size_t heads,size_t width,float eps) {
     for(size_t h=0;h<heads;++h) {
         float* p=x.data()+h*width; double sum=0;
         for(size_t i=0;i<width;++i)sum+=double(p[i])*p[i];
-        const float scale=1.0f/std::sqrt(float(sum)+1.0e-6f);
+        const float scale=1.0f/std::sqrt(float(sum)+eps);
         for(size_t i=0;i<width;++i)p[i]*=scale;
     }
 }
@@ -193,29 +196,44 @@ const std::vector<float>& Qwen35Pipeline::forward(int token,bool compute_logits)
                 auto q=std::span<float>(activated.data(),key_width);
                 auto k=std::span<float>(activated.data()+key_width,key_width);
                 auto v=std::span<float>(activated.data()+2*key_width,cfg_.ssm_inner_size);
-                unit_norm(q,cfg_.ssm_group_count,cfg_.ssm_state_size);
-                unit_norm(k,cfg_.ssm_group_count,cfg_.ssm_state_size);
+                unit_norm(q,cfg_.ssm_group_count,cfg_.ssm_state_size,cfg_.eps);
+                unit_norm(k,cfg_.ssm_group_count,cfg_.ssm_state_size,cfg_.eps);
+                const float q_scale=1.0f/std::sqrt(float(cfg_.ssm_state_size));
+                for(float& value:q)value*=q_scale;
                 const float* alog=reinterpret_cast<const float*>(l.a_log->data);
                 const float* dt=reinterpret_cast<const float*>(l.dt_bias->data);
-                std::vector<float> y(cfg_.ssm_inner_size);
+                std::vector<float> y(cfg_.ssm_inner_size), predicted(cfg_.ssm_state_size), delta(cfg_.ssm_state_size);
                 for(size_t vh=0;vh<value_heads;++vh) {
-                    const size_t kh=vh/(value_heads/cfg_.ssm_group_count);
-                    const float decay=std::exp(-std::exp(alog[vh])*std::log1p(std::exp(alpha[vh]+dt[vh])));
+                    const size_t kh=vh%cfg_.ssm_group_count;
+                    // GGUF stores ssm_a as the already transformed negative decay
+                    // coefficient (-exp(A_log)). The recurrent kernel is therefore
+                    // exp(ssm_a * softplus(alpha + dt_bias)).
+                    const float decay=std::exp(alog[vh]*softplus(alpha[vh]+dt[vh]));
                     const float b=sigmoid(beta[vh]);
                     float* state=l.recurrent.data()+vh*cfg_.ssm_state_size*cfg_.ssm_state_size;
                     const float* khvec=k.data()+kh*cfg_.ssm_state_size;
                     const float* qhvec=q.data()+kh*cfg_.ssm_state_size;
                     const float* vhvec=v.data()+vh*cfg_.ssm_state_size;
-                    std::array<float,128> predicted{}, delta{};
-                    for(size_t i=0;i<cfg_.ssm_state_size;++i)for(size_t j=0;j<cfg_.ssm_state_size;++j) {
-                        float& s=state[i*cfg_.ssm_state_size+j];s*=decay;predicted[j]+=s*khvec[i];
+                    // State is [value_dim, key_dim], matching ggml's
+                    // [head_v_dim, head_k_dim, n_head_v] view.
+                    for(size_t value=0;value<cfg_.ssm_state_size;++value) {
+                        float prediction=0.0f;
+                        for(size_t key=0;key<cfg_.ssm_state_size;++key) {
+                            float& s=state[value*cfg_.ssm_state_size+key];
+                            s*=decay;
+                            prediction+=s*khvec[key];
+                        }
+                        predicted[value]=prediction;
+                        delta[value]=(vhvec[value]-prediction)*b;
                     }
-                    for(size_t j=0;j<cfg_.ssm_state_size;++j)delta[j]=(vhvec[j]-predicted[j])*b;
-                    for(size_t i=0;i<cfg_.ssm_state_size;++i)for(size_t j=0;j<cfg_.ssm_state_size;++j)
-                        state[i*cfg_.ssm_state_size+j]+=khvec[i]*delta[j];
-                    for(size_t j=0;j<cfg_.ssm_state_size;++j) {
-                        float value=0;for(size_t i=0;i<cfg_.ssm_state_size;++i)value+=state[i*cfg_.ssm_state_size+j]*qhvec[i];
-                        y[vh*cfg_.ssm_state_size+j]=value/std::sqrt(float(cfg_.ssm_state_size));
+                    for(size_t value=0;value<cfg_.ssm_state_size;++value)
+                        for(size_t key=0;key<cfg_.ssm_state_size;++key)
+                            state[value*cfg_.ssm_state_size+key]+=delta[value]*khvec[key];
+                    for(size_t value=0;value<cfg_.ssm_state_size;++value) {
+                        float result=0.0f;
+                        for(size_t key=0;key<cfg_.ssm_state_size;++key)
+                            result+=state[value*cfg_.ssm_state_size+key]*qhvec[key];
+                        y[vh*cfg_.ssm_state_size+value]=result;
                     }
                     double ss=0;for(size_t j=0;j<cfg_.ssm_state_size;++j)ss+=double(y[vh*cfg_.ssm_state_size+j])*y[vh*cfg_.ssm_state_size+j];
                     float scale=1.0f/std::sqrt(float(ss/double(cfg_.ssm_state_size))+cfg_.eps);
@@ -229,7 +247,10 @@ const std::vector<float>& Qwen35Pipeline::forward(int token,bool compute_logits)
             } else {
                 std::vector<float> qg(2*qwidth);
                 project(*l.q,norm_,qg); project(*l.k,norm_,k_); project(*l.v,norm_,v_);
-                std::copy_n(qg.data(),qwidth,q_.data());
+                // attn_q is laid out per head as [Q_head, gate_head], not
+                // [all Q, all gates]. This is the ggml view used by qwen35.cpp.
+                for(size_t h=0;h<cfg_.heads;++h)
+                    std::copy_n(qg.data()+h*2*cfg_.head_dim,cfg_.head_dim,q_.data()+h*cfg_.head_dim);
                 auto query=std::span<float>(q_.data(),qwidth);
                 for(size_t h=0;h<cfg_.heads;++h)rms(std::span<const float>(query.data()+h*cfg_.head_dim,cfg_.head_dim),l.q_norm_w,cfg_.eps,std::span<float>(query.data()+h*cfg_.head_dim,cfg_.head_dim));
                 for(size_t h=0;h<cfg_.kv_heads;++h)rms(std::span<const float>(k_.data()+h*cfg_.head_dim,cfg_.head_dim),l.k_norm_w,cfg_.eps,std::span<float>(k_.data()+h*cfg_.head_dim,cfg_.head_dim));
@@ -239,7 +260,7 @@ const std::vector<float>& Qwen35Pipeline::forward(int token,bool compute_logits)
                 std::copy(v_.begin(),v_.end(),l.values.begin()+position_*kvwidth);
                 attention(query,std::span<const float>(l.keys.data(),(position_+1)*kvwidth),
                     std::span<const float>(l.values.data(),(position_+1)*kvwidth),cfg_.heads,cfg_.kv_heads,cfg_.head_dim,position_+1,attn_,pool_);
-                for(size_t i=0;i<qwidth;++i)attn_[i]*=sigmoid(qg[qwidth+i]);
+                for(size_t h=0;h<cfg_.heads;++h) for(size_t j=0;j<cfg_.head_dim;++j) attn_[h*cfg_.head_dim+j]*=sigmoid(qg[h*2*cfg_.head_dim+cfg_.head_dim+j]);
                 project(*l.o,attn_,projection_);
                 for(size_t i=0;i<cfg_.hidden;++i)x_[i]+=projection_[i];
             }

@@ -11,6 +11,10 @@
 - 贪心和温度采样、聊天模板的单轮 user prompt、CSV 激活 trace。
 - CPU 线程池。当前权重矩阵按输出行解量化，代码清晰但仍是调试基线。
 
+### Qwen3.5 DeltaNet 对齐状态
+
+Qwen3.5 管线已按官方 Qwen3.5/DeltaNet 参考路径修正关键计算：recurrent state 使用 `[value_dim, key_dim]` 布局，value head 到 key head 使用 tiled (`vh % n_key_heads`) 映射，`ssm_a` 按 GGUF 已变换的负衰减系数处理，Q/K 使用 L2 norm 和 `1/sqrt(head_dim)` 缩放，full-attention 的 Q/gate 按 head 交错布局读取。测试加入了 `2+2=` 的贪心 logits sentinel；仍未完成与外部引擎的逐层张量误差报告。详细记录见 [docs/qwen35-deltanet-alignment.md](docs/qwen35-deltanet-alignment.md)。
+
 ### 执行管线边界
 
 模型执行通过 `InferencePipeline` 接口调用；`create_pipeline()` 按 GGUF 的 `general.architecture` 分派。目前 `NanbeigePipeline` 和 `Qwen35Pipeline` 分别承载两种前向路径。Qwen3.5 目前是 text-only 执行器，图像输入仍未接入。GGUF 解析、量化矩阵算子、profile 等可共享设施留在管线之外；模型专属的层拓扑和 cache/state 应留在各自管线里。旧的 `Model` 名称暂时保留为 Nanbeige 的兼容别名。
