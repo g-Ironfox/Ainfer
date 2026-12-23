@@ -54,7 +54,7 @@ MiniCPM5Pipeline::MiniCPM5Pipeline(const Gguf& f,size_t context,size_t threads,c
     const size_t qwidth=heads_*head_dim_,kvwidth=kv_heads_*head_dim_;
     x_.resize(hidden_); norm_.resize(hidden_); q_gate_.resize(qwidth); q_.resize(qwidth); k_.resize(kvwidth); v_.resize(kvwidth); attn_.resize(qwidth); projection_.resize(hidden_); gate_.resize(ff_); up_.resize(ff_); ffn_out_.resize(hidden_); logits_.resize(vocab_); router_.resize(experts_);
     expert_gate_.resize(expert_ff_); expert_up_.resize(expert_ff_); expert_out_.resize(hidden_); shared_gate_.resize(expert_ff_); shared_up_.resize(expert_ff_); shared_out_.resize(hidden_);
-    const size_t int8_width=std::max({hidden_,heads_*head_dim_,kv_heads_*head_dim_,ff_,expert_ff_,experts_}); int8_quant_.resize(int8_width); int8_scales_.resize(int8_width/32); int8_sum16_.resize(int8_width/16);
+    const size_t int8_width=std::max({hidden_,heads_*head_dim_,kv_heads_*head_dim_,ff_,expert_ff_,experts_}); int8_quant_.resize(int8_width); int8_scales_.resize(int8_width/32); int8_sum16_.resize(int8_width/16); expert_int8_quant_.resize(expert_ff_); expert_int8_scales_.resize(expert_ff_/32); expert_int8_sum16_.resize(expert_ff_/16);
     if(!trace_path.empty()){trace_.open(trace_path);if(!trace_)throw std::runtime_error("cannot open trace file");trace_<<"position,layer,stage,rms,max_abs,first_0,first_1,first_2,first_3\n"<<std::setprecision(9);}
 }
 const Tensor* MiniCPM5Pipeline::checked(const std::string& n,std::initializer_list<uint64_t> s) const{return require_tensor(file_,n,s);}
@@ -62,7 +62,7 @@ std::vector<float> MiniCPM5Pipeline::norm_weight(const std::string& n,size_t siz
 size_t MiniCPM5Pipeline::kv_bytes() const { size_t b=0;for(const auto& l:layers_)b+=(l.keys.capacity()+l.values.capacity())*sizeof(float);return b; }
 void MiniCPM5Pipeline::reset(){position_=0;for(auto&l:layers_){std::fill(l.keys.begin(),l.keys.end(),0);std::fill(l.values.begin(),l.values.end(),0);}}
 void MiniCPM5Pipeline::configure(const PipelineOptions& o){int8_matvec_=o.int8_matvec; demand_paging_=o.demand_paging && profile_==nullptr;}
-void MiniCPM5Pipeline::set_profile(Profile* p){profile_=p;if(!p)return;p->memory("model file mapping",file_.file_bytes(),"只读 GGUF 文件映射；按需分页模式下仅访问页驻留");p->memory("KV cache",kv_bytes(),"FP32 attention K/V cache");p->memory("activation buffers",uint64_t((x_.capacity()+norm_.capacity()+q_gate_.capacity()+q_.capacity()+k_.capacity()+v_.capacity()+attn_.capacity()+projection_.capacity()+ffn_out_.capacity()+logits_.capacity()+router_.capacity()+expert_gate_.capacity()+expert_up_.capacity()+expert_out_.capacity()+shared_gate_.capacity()+shared_up_.capacity()+shared_out_.capacity())*sizeof(float)),"持久激活缓冲");}
+void MiniCPM5Pipeline::set_profile(Profile* p){profile_=p;if(!p)return;p->memory("model file mapping",file_.file_bytes(),"只读 GGUF 文件映射；按需分页模式下仅访问页驻留");p->memory("KV cache",kv_bytes(),"FP32 attention K/V cache");p->memory("activation buffers",uint64_t((x_.capacity()+norm_.capacity()+q_gate_.capacity()+q_.capacity()+k_.capacity()+v_.capacity()+attn_.capacity()+projection_.capacity()+ffn_out_.capacity()+logits_.capacity()+router_.capacity()+expert_gate_.capacity()+expert_up_.capacity()+expert_out_.capacity()+shared_gate_.capacity()+shared_up_.capacity()+shared_out_.capacity())*sizeof(float)+int8_quant_.capacity()*sizeof(int8_t)+int8_scales_.capacity()*sizeof(float)+int8_sum16_.capacity()*sizeof(int32_t)+expert_int8_quant_.capacity()*sizeof(int8_t)+expert_int8_scales_.capacity()*sizeof(float)+expert_int8_sum16_.capacity()*sizeof(int32_t)),"持久激活缓冲");}
 void MiniCPM5Pipeline::trace(const char* name,int layer,std::span<const float> v){if(!trace_.is_open())return;double ss=0;float ma=0;for(float x:v){if(!std::isfinite(x))throw std::runtime_error(std::string("non-finite activation in ")+name);ss+=double(x)*x;ma=std::max(ma,std::abs(x));}trace_<<position_<<','<<layer<<','<<name<<','<<std::sqrt(ss/std::max<size_t>(1,v.size()))<<','<<ma;for(size_t i=0;i<4;++i)trace_<<','<<(i<v.size()?v[i]:0);trace_<<'\n';}
 void MiniCPM5Pipeline::matvec(const Tensor& t,std::span<const float> in,std::span<float> out){
     const size_t rows=t.elements()/size_t(t.shape.at(0)); if(out.size()!=rows)throw std::invalid_argument("matvec output size mismatch");
@@ -144,16 +144,16 @@ void MiniCPM5Pipeline::moe(const Layer& l,std::span<const float> in,int layer) {
                 expert_gate_[j]=expert_gate_[j]/(1+std::exp(-expert_gate_[j]))*expert_up_[j];
             if (use_int8) {
                 quantize_int8(std::span<const float>(expert_gate_.data(),expert_gate_.size()),
-                    std::span<int8_t>(int8_quant_.data(),expert_gate_.size()),
-                    std::span<float>(int8_scales_.data(),expert_gate_.size()/32),
-                    std::span<int32_t>(int8_sum16_.data(),expert_gate_.size()/16));
+                    std::span<int8_t>(expert_int8_quant_.data(),expert_gate_.size()),
+                    std::span<float>(expert_int8_scales_.data(),expert_gate_.size()/32),
+                    std::span<int32_t>(expert_int8_sum16_.data(),expert_gate_.size()/16));
             }
             Tensor down_view=expert_view(*l.exp_down,e,hidden_);
             if (use_int8) {
                 matvec_int8_quantized(down_view,
-                    std::span<const int8_t>(int8_quant_.data(),expert_gate_.size()),
-                    std::span<const float>(int8_scales_.data(),expert_gate_.size()/32),
-                    std::span<const int32_t>(int8_sum16_.data(),expert_gate_.size()/16),
+                    std::span<const int8_t>(expert_int8_quant_.data(),expert_gate_.size()),
+                    std::span<const float>(expert_int8_scales_.data(),expert_gate_.size()/32),
+                    std::span<const int32_t>(expert_int8_sum16_.data(),expert_gate_.size()/16),
                     expert_out_,pool_);
             } else {
                 matvec(down_view,expert_gate_,expert_out_);
