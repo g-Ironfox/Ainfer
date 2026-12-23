@@ -303,13 +303,19 @@ const std::vector<float>& Qwen35Pipeline::forward(int token,bool compute_logits)
                         predicted[value]=prediction;
                         delta[value]=(vhvec[value]-prediction)*b;
                     }
-                    for(size_t value=0;value<cfg_.ssm_state_size;++value)
-                        for(size_t key=0;key<cfg_.ssm_state_size;++key)
-                            state[value*cfg_.ssm_state_size+key]+=delta[value]*khvec[key];
+                    // Apply the rank-1 delta and immediately accumulate the
+                    // query read in the same state pass. The prediction above
+                    // must complete first (delta couples every key), but this
+                    // fuses two full state traversals into one.
                     for(size_t value=0;value<cfg_.ssm_state_size;++value) {
+                        const size_t row=value*cfg_.ssm_state_size;
+                        const float update=delta[value];
                         float result=0.0f;
-                        for(size_t key=0;key<cfg_.ssm_state_size;++key)
-                            result+=state[value*cfg_.ssm_state_size+key]*qhvec[key];
+                        for(size_t key=0;key<cfg_.ssm_state_size;++key) {
+                            float& state_value=state[row+key];
+                            state_value+=update*khvec[key];
+                            result+=state_value*qhvec[key];
+                        }
                         y[vh*cfg_.ssm_state_size+value]=result;
                     }
                     double ss=0;for(size_t j=0;j<cfg_.ssm_state_size;++j)ss+=double(y[vh*cfg_.ssm_state_size+j])*y[vh*cfg_.ssm_state_size+j];
