@@ -73,22 +73,138 @@ void MiniCPM5Pipeline::matvec(const Tensor& t,std::span<const float> in,std::spa
     }
     pool_.parallel_for(rows,[&](size_t a,size_t b){for(size_t r=a;r<b;++r)out[r]=dot_row(t,r,in.data());});
 }
-void MiniCPM5Pipeline::moe(const Layer& l,std::span<const float> in){
-    matvec(*l.router,in,router_);
-    if(l.router_bias->type!=0) throw std::runtime_error("MiniCPM5 router bias must be F32");
-    const auto* bias=reinterpret_cast<const float*>(l.router_bias->data);
-    for(size_t i=0;i<experts_;++i) router_[i]=1.0f/(1.0f+std::exp(-router_[i]))+bias[i];
-    std::vector<int> ids(experts_);std::iota(ids.begin(),ids.end(),0);std::partial_sort(ids.begin(),ids.begin()+top_k_,ids.end(),[&](int a,int b){return router_[a]>router_[b];});
-    float sum=0;std::vector<float> w(top_k_);for(size_t j=0;j<top_k_;++j){w[j]=router_[ids[j]];sum+=w[j];}if(expert_norm_)for(float&v:w)v/=sum+1e-20f;for(float&v:w)v*=expert_scale_;
-    matvec(*l.shared_gate,in,shared_gate_);matvec(*l.shared_up,in,shared_up_);for(size_t j=0;j<expert_ff_;++j)shared_gate_[j]=shared_gate_[j]/(1+std::exp(-shared_gate_[j]))*shared_up_[j];matvec(*l.shared_down,shared_gate_,shared_out_);std::fill(ffn_out_.begin(),ffn_out_.end(),0);for(size_t j=0;j<hidden_;++j)ffn_out_[j]=shared_out_[j];
-    for(size_t ei=0;ei<top_k_;++ei){const size_t e=size_t(ids[ei]);const size_t gbase=e*expert_ff_, dbase=e*hidden_;pool_.parallel_for(expert_ff_,[&](size_t a,size_t b){for(size_t j=a;j<b;++j){expert_gate_[j]=dot_row(*l.exp_gate,gbase+j,in.data());expert_up_[j]=dot_row(*l.exp_up,gbase+j,in.data());expert_gate_[j]=expert_gate_[j]/(1+std::exp(-expert_gate_[j]))*expert_up_[j];}});pool_.parallel_for(hidden_,[&](size_t a,size_t b){for(size_t j=a;j<b;++j)expert_out_[j]=dot_row(*l.exp_down,dbase+j,expert_gate_.data());});for(size_t j=0;j<hidden_;++j)ffn_out_[j]+=w[ei]*expert_out_[j];}
+void MiniCPM5Pipeline::moe(const Layer& l,std::span<const float> in,int layer) {
+    auto stage = [&](const char* name, auto&& fn) {
+        if (profile_) profile_->measure(name, int64_t(position_), layer, {}, fn, true);
+        else fn();
+    };
+    std::vector<int> ids;
+    std::vector<float> w;
+    stage("moe_router", [&] {
+        matvec(*l.router,in,router_);
+        if(l.router_bias->type!=0) throw std::runtime_error("MiniCPM5 router bias must be F32");
+        const auto* bias=reinterpret_cast<const float*>(l.router_bias->data);
+        for(size_t i=0;i<experts_;++i) router_[i]=1.0f/(1.0f+std::exp(-router_[i]))+bias[i];
+        ids.resize(experts_); std::iota(ids.begin(),ids.end(),0);
+        std::partial_sort(ids.begin(),ids.begin()+top_k_,ids.end(),[&](int a,int b){return router_[a]>router_[b];});
+        float sum=0; w.resize(top_k_);
+        for(size_t j=0;j<top_k_;++j){w[j]=router_[ids[j]];sum+=w[j];}
+        if(expert_norm_)for(float&v:w)v/=sum+1e-20f;
+        for(float&v:w)v*=expert_scale_;
+    });
+    stage("moe_shared", [&] {
+        matvec(*l.shared_gate,in,shared_gate_);
+        matvec(*l.shared_up,in,shared_up_);
+        for(size_t j=0;j<expert_ff_;++j)shared_gate_[j]=shared_gate_[j]/(1+std::exp(-shared_gate_[j]))*shared_up_[j];
+        matvec(*l.shared_down,shared_gate_,shared_out_);
+        std::copy(shared_out_.begin(),shared_out_.end(),ffn_out_.begin());
+    });
+    stage("moe_selected", [&] {
+        // The selected-expert tensors are rank-3 GGUF tensors, but each
+        // expert slice is still a contiguous sequence of matvec rows.  Reuse
+        // one INT8 activation quantization across gate and up, then quantize
+        // the gated intermediate once before the down projection.
+        const bool use_int8 = int8_matvec_;
+        if (use_int8) {
+            if (in.empty() || in.size() % 32 || expert_ff_ % 32)
+                throw std::invalid_argument("MiniCPM5 INT8 MoE requires widths divisible by 32");
+            quantize_int8(in,
+                std::span<int8_t>(int8_quant_.data(),in.size()),
+                std::span<float>(int8_scales_.data(),in.size()/32),
+                std::span<int32_t>(int8_sum16_.data(),in.size()/16));
+        }
+        for(size_t ei=0;ei<top_k_;++ei){
+            const size_t e=size_t(ids[ei]);
+            const size_t gbase=e*expert_ff_, dbase=e*hidden_;
+            pool_.parallel_for(expert_ff_,[&](size_t a,size_t b){
+                for(size_t j=a;j<b;++j){
+                    if (use_int8) {
+                        expert_gate_[j]=dot_row_int8(*l.exp_gate,gbase+j,int8_quant_.data(),int8_scales_.data(),int8_sum16_.data());
+                        expert_up_[j]=dot_row_int8(*l.exp_up,gbase+j,int8_quant_.data(),int8_scales_.data(),int8_sum16_.data());
+                    } else {
+                        expert_gate_[j]=dot_row(*l.exp_gate,gbase+j,in.data());
+                        expert_up_[j]=dot_row(*l.exp_up,gbase+j,in.data());
+                    }
+                    expert_gate_[j]=expert_gate_[j]/(1+std::exp(-expert_gate_[j]))*expert_up_[j];
+                }
+            });
+            if (use_int8) {
+                quantize_int8(std::span<const float>(expert_gate_.data(),expert_gate_.size()),
+                    std::span<int8_t>(int8_quant_.data(),expert_gate_.size()),
+                    std::span<float>(int8_scales_.data(),expert_gate_.size()/32),
+                    std::span<int32_t>(int8_sum16_.data(),expert_gate_.size()/16));
+            }
+            pool_.parallel_for(hidden_,[&](size_t a,size_t b){
+                for(size_t j=a;j<b;++j) {
+                    expert_out_[j] = use_int8
+                        ? dot_row_int8(*l.exp_down,dbase+j,int8_quant_.data(),int8_scales_.data(),int8_sum16_.data())
+                        : dot_row(*l.exp_down,dbase+j,expert_gate_.data());
+                }
+            });
+            for(size_t j=0;j<hidden_;++j)ffn_out_[j]+=w[ei]*expert_out_[j];
+        }
+    });
 }
 const std::vector<float>& MiniCPM5Pipeline::forward(int token,bool compute_logits){
     if(token<0||size_t(token)>=vocab_) throw std::out_of_range("input token");
     if(position_>=context_) throw std::out_of_range("context exhausted");
-    const size_t qwidth=heads_*head_dim_,kvwidth=kv_heads_*head_dim_;dequantize_row(*embedding_,size_t(token),x_.data());
-    for(size_t li=0;li<layers_count_;++li){auto&l=layers_[li];rms_norm(x_,l.attn_norm,eps_,norm_);matvec(*l.q_gate,norm_,q_gate_);std::copy(q_gate_.begin(),q_gate_.end(),q_.begin());matvec(*l.k,norm_,k_);matvec(*l.v,norm_,v_);rope_half(q_,heads_,head_dim_,position_,rope_base_);rope_half(k_,kv_heads_,head_dim_,position_,rope_base_);std::copy(k_.begin(),k_.end(),l.keys.begin()+position_*kvwidth);std::copy(v_.begin(),v_.end(),l.values.begin()+position_*kvwidth);attention(q_,std::span<const float>(l.keys.data(),(position_+1)*kvwidth),std::span<const float>(l.values.data(),(position_+1)*kvwidth),heads_,kv_heads_,head_dim_,position_+1,attn_,pool_);const size_t gateoff=qwidth/2;for(size_t j=0;j<qwidth;++j)attn_[j]*=1.0f/(1.0f+std::exp(-q_gate_[gateoff+j]));matvec(*l.o,attn_,projection_);for(size_t j=0;j<hidden_;++j)x_[j]+=projection_[j];rms_norm(x_,l.ffn_norm,eps_,norm_);if(li==0){matvec(*l.dense_gate,norm_,gate_);matvec(*l.dense_up,norm_,up_);for(size_t j=0;j<ff_;++j)gate_[j]=gate_[j]/(1+std::exp(-gate_[j]))*up_[j];matvec(*l.dense_down,gate_,ffn_out_);}else moe(l,norm_);for(size_t j=0;j<hidden_;++j)x_[j]+=ffn_out_[j];trace("layer",int(li),x_);if(demand_paging_)file_.trim_resident_pages();}
-    ++position_;if(compute_logits){rms_norm(x_,output_norm_,eps_,norm_);matvec(*output_,norm_,logits_);}return logits_;
+    const size_t qwidth=heads_*head_dim_,kvwidth=kv_heads_*head_dim_;
+    dequantize_row(*embedding_,size_t(token),x_.data());
+    for(size_t li=0;li<layers_count_;++li){
+        auto& l=layers_[li];
+        auto stage = [&](const char* name, auto&& fn) {
+            if (profile_) profile_->measure(name, int64_t(position_), int(li), {}, fn, true);
+            else fn();
+        };
+        stage("attn_norm", [&]{ rms_norm(x_,l.attn_norm,eps_,norm_); });
+        stage("attn_qkv", [&]{
+            matvec(*l.q_gate,norm_,q_gate_);
+            std::copy(q_gate_.begin(),q_gate_.end(),q_.begin());
+            matvec(*l.k,norm_,k_);
+            matvec(*l.v,norm_,v_);
+            rope_half(q_,heads_,head_dim_,position_,rope_base_);
+            rope_half(k_,kv_heads_,head_dim_,position_,rope_base_);
+            std::copy(k_.begin(),k_.end(),l.keys.begin()+position_*kvwidth);
+            std::copy(v_.begin(),v_.end(),l.values.begin()+position_*kvwidth);
+        });
+        stage("attn_compute", [&]{
+            attention(q_,std::span<const float>(l.keys.data(),(position_+1)*kvwidth),
+                      std::span<const float>(l.values.data(),(position_+1)*kvwidth),
+                      heads_,kv_heads_,head_dim_,position_+1,attn_,pool_);
+            const size_t gateoff=qwidth/2;
+            for(size_t j=0;j<qwidth;++j)attn_[j]*=1.0f/(1.0f+std::exp(-q_gate_[gateoff+j]));
+        });
+        stage("attn_output", [&]{
+            matvec(*l.o,attn_,projection_);
+            for(size_t j=0;j<hidden_;++j)x_[j]+=projection_[j];
+        });
+        stage("ffn_norm", [&]{ rms_norm(x_,l.ffn_norm,eps_,norm_); });
+        if(li==0) {
+            stage("ffn_dense", [&]{
+                matvec(*l.dense_gate,norm_,gate_);
+                matvec(*l.dense_up,norm_,up_);
+                for(size_t j=0;j<ff_;++j)gate_[j]=gate_[j]/(1+std::exp(-gate_[j]))*up_[j];
+                matvec(*l.dense_down,gate_,ffn_out_);
+            });
+        } else {
+            stage("ffn_moe", [&]{ moe(l,norm_,int(li)); });
+        }
+        stage("ffn_residual", [&]{ for(size_t j=0;j<hidden_;++j)x_[j]+=ffn_out_[j]; });
+        trace("layer",int(li),x_);
+        if(demand_paging_)file_.trim_resident_pages();
+    }
+    ++position_;
+    if(compute_logits) {
+        if (profile_) profile_->measure("output_logits", int64_t(position_-1), -1, {}, [&] {
+            rms_norm(x_,output_norm_,eps_,norm_);
+            matvec(*output_,norm_,logits_);
+        }, true);
+        else {
+            rms_norm(x_,output_norm_,eps_,norm_);
+            matvec(*output_,norm_,logits_);
+        }
+    }
+    return logits_;
 }
 const std::vector<float>& MiniCPM5Pipeline::forward_batch(std::span<const int>){throw std::logic_error("MiniCPM5 does not support batched prefill");}
 }

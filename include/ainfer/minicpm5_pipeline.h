@@ -38,6 +38,6 @@ private:
     const Tensor* checked(const std::string&,std::initializer_list<uint64_t>) const;
     std::vector<float> norm_weight(const std::string&,size_t) const;
     void matvec(const Tensor&,std::span<const float>,std::span<float>);
-    void moe(const Layer&,std::span<const float>);
+    void moe(const Layer&,std::span<const float>,int layer);
 };
 }
