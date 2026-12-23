@@ -36,6 +36,8 @@ private:
         std::vector<float> keys,values,conv_history,recurrent;
     };
     void project(const Tensor& weight,std::span<const float> input,std::span<float> output);
+    void project_fused(std::span<const MatVecOutput> tasks,std::span<const float> input);
+    void quantize_input(std::span<const float> input);
     void trace(const char* stage,size_t layer,std::span<const float> values);
     const Gguf& file_;
     Qwen35Config cfg_;
@@ -48,5 +50,10 @@ private:
     std::ofstream trace_;
     Profile* profile_=nullptr;
     Explain* explain_=nullptr;
+    bool int8_matvec_=false;
+    size_t int8_rows_per_tile_=2;
+    std::vector<int8_t> int8_quant_;
+    std::vector<float> int8_scales_;
+    std::vector<int32_t> int8_sum16_;
 };
 } // namespace ainfer

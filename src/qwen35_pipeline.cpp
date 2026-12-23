@@ -123,6 +123,10 @@ Qwen35Pipeline::Qwen35Pipeline(const Gguf& f,size_t context,size_t threads,const
     x_.resize(h); norm_.resize(h); projection_.resize(h); q_.resize(qwidth*2);
     k_.resize(kvwidth); v_.resize(kvwidth); attn_.resize(qwidth); gate_values_.resize(cfg_.intermediate);
     up_.resize(cfg_.intermediate); logits_.resize(cfg_.vocab);
+    const size_t int8_width=std::max({cfg_.hidden,cfg_.intermediate,cfg_.heads*cfg_.head_dim,cfg_.ssm_inner_size});
+    int8_quant_.resize(int8_width);
+    int8_scales_.resize((int8_width+31)/32);
+    int8_sum16_.resize((int8_width+15)/16);
     if(!trace_path.empty()) {
         trace_.open(trace_path); if(!trace_)throw std::runtime_error("cannot open trace file");
         trace_<<"position,layer,stage,rms,max_abs,first_0,first_1,first_2,first_3\n"<<std::setprecision(9);
@@ -140,9 +144,10 @@ void Qwen35Pipeline::reset() {
     }
 }
 void Qwen35Pipeline::configure(const PipelineOptions& options) {
-    if(options.int8_matvec)throw std::invalid_argument("Qwen3.5 INT8 matvec is not implemented");
     if(options.int8_rows_per_tile!=2 && options.int8_rows_per_tile!=4)
         throw std::invalid_argument("INT8 rows per tile must be 2 or 4");
+    int8_matvec_=options.int8_matvec;
+    int8_rows_per_tile_=options.int8_rows_per_tile;
 }
 void Qwen35Pipeline::set_profile(Profile* profile) {
     profile_=profile; if(!profile_)return;
@@ -152,9 +157,39 @@ void Qwen35Pipeline::set_profile(Profile* profile) {
     for(const auto& l:layers_){recurrent+=l.recurrent.capacity()*sizeof(float);conv+=l.conv_history.capacity()*sizeof(float);}
     profile_->memory("DeltaNet recurrent state",recurrent,"FP32 per-value-head matrix state");
     profile_->memory("DeltaNet convolution history",conv,"FP32 causal convolution history");
+    profile_->memory("INT8 activation workspace",int8_quant_.capacity()*sizeof(int8_t)+int8_scales_.capacity()*sizeof(float)+int8_sum16_.capacity()*sizeof(int32_t),"reused activation quantization buffers");
+}
+void Qwen35Pipeline::quantize_input(std::span<const float> input) {
+    if(input.size()>int8_quant_.size()) throw std::invalid_argument("Qwen3.5 INT8 input is wider than the workspace");
+    quantize_int8(input,std::span<int8_t>(int8_quant_.data(),input.size()),
+        std::span<float>(int8_scales_.data(),(input.size()+31)/32),
+        std::span<int32_t>(int8_sum16_.data(),(input.size()+15)/16));
 }
 void Qwen35Pipeline::project(const Tensor& weight,std::span<const float> input,std::span<float> output) {
-    matvec(weight,input,output,pool_);
+    if(!int8_matvec_ || (weight.type!=12 && weight.type!=14)) {
+        matvec(weight,input,output,pool_);
+        return;
+    }
+    quantize_input(input);
+    matvec_int8_quantized(weight,std::span<const int8_t>(int8_quant_.data(),input.size()),
+        std::span<const float>(int8_scales_.data(),(input.size()+31)/32),
+        std::span<const int32_t>(int8_sum16_.data(),(input.size()+15)/16),output,pool_);
+}
+void Qwen35Pipeline::project_fused(std::span<const MatVecOutput> tasks,std::span<const float> input) {
+    if(tasks.empty()) throw std::invalid_argument("Qwen3.5 fused projection requires tasks");
+    bool quantized=int8_matvec_;
+    for(const auto& task:tasks) {
+        if(!task.weight) throw std::invalid_argument("null Qwen3.5 fused projection weight");
+        quantized = quantized && (task.weight->type==12 || task.weight->type==14);
+    }
+    if(!quantized) {
+        matvec_fused(tasks,input,pool_);
+        return;
+    }
+    quantize_input(input);
+    matvec_int8_quantized_fused(tasks,std::span<const int8_t>(int8_quant_.data(),input.size()),
+        std::span<const float>(int8_scales_.data(),(input.size()+31)/32),
+        std::span<const int32_t>(int8_sum16_.data(),(input.size()+15)/16),pool_,int8_rows_per_tile_);
 }
 void Qwen35Pipeline::trace(const char* stage,size_t layer,std::span<const float> values) {
     if(!trace_)return;
@@ -181,7 +216,7 @@ const std::vector<float>& Qwen35Pipeline::forward(int token,bool compute_logits)
                 const size_t total=2*key_width+cfg_.ssm_inner_size;
                 std::vector<float> qkv(total), z(cfg_.ssm_inner_size), alpha(value_heads), beta(value_heads);
                 std::array<MatVecOutput,4> tasks{{{l.qkv,qkv},{l.gate,z},{l.alpha,alpha},{l.beta,beta}}};
-                matvec_fused(tasks,norm_,pool_);
+                project_fused(tasks,norm_);
                 const size_t history=cfg_.ssm_conv_kernel-1;
                 std::vector<float> activated(total);
                 const float* convw=reinterpret_cast<const float*>(l.conv->data);
@@ -246,7 +281,8 @@ const std::vector<float>& Qwen35Pipeline::forward(int token,bool compute_logits)
                 for(size_t i=0;i<cfg_.hidden;++i)x_[i]+=projection_[i];
             } else {
                 std::vector<float> qg(2*qwidth);
-                project(*l.q,norm_,qg); project(*l.k,norm_,k_); project(*l.v,norm_,v_);
+                std::array<MatVecOutput,3> tasks{{{l.q,qg},{l.k,k_},{l.v,v_}}};
+                project_fused(tasks,norm_);
                 // attn_q is laid out per head as [Q_head, gate_head], not
                 // [all Q, all gates]. This is the ggml view used by qwen35.cpp.
                 for(size_t h=0;h<cfg_.heads;++h)
@@ -265,7 +301,8 @@ const std::vector<float>& Qwen35Pipeline::forward(int token,bool compute_logits)
                 for(size_t i=0;i<cfg_.hidden;++i)x_[i]+=projection_[i];
             }
             rms(x_,l.post_w,cfg_.eps,norm_);
-            project(*l.ffn_gate,norm_,gate_values_);project(*l.ffn_up,norm_,up_);
+            std::array<MatVecOutput,2> ffn_tasks{{{l.ffn_gate,gate_values_},{l.ffn_up,up_}}};
+            project_fused(ffn_tasks,norm_);
             for(size_t i=0;i<cfg_.intermediate;++i)gate_values_[i]=silu(gate_values_[i])*up_[i];
             project(*l.ffn_down,gate_values_,projection_);
             for(size_t i=0;i<cfg_.hidden;++i)x_[i]+=projection_[i];

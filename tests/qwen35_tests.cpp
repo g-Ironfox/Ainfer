@@ -36,6 +36,13 @@ int main(int argc,char**argv){
         for(int token:arithmetic)arithmetic_logits=model->forward(token);
         const auto predicted=std::distance(arithmetic_logits.begin(),std::max_element(arithmetic_logits.begin(),arithmetic_logits.end()));
         if(predicted!=tokenizer.id("4"))throw std::runtime_error("Qwen DeltaNet arithmetic sentinel mismatch");
+        auto int8_model=create_pipeline(file,8,2);
+        int8_model->configure(PipelineOptions{true,2});
+        int8_model->reset();
+        std::vector<float> int8_logits;
+        for(int token:arithmetic)int8_logits=int8_model->forward(token);
+        const auto int8_predicted=std::distance(int8_logits.begin(),std::max_element(int8_logits.begin(),int8_logits.end()));
+        if(int8_predicted!=tokenizer.id("4"))throw std::runtime_error("Qwen INT8 arithmetic sentinel mismatch");
         std::cout<<"Qwen3.5 text pipeline smoke test passed: tokenizer, factory, one-step logits, reset\n";
         return 0;
     }catch(const std::exception&e){std::cerr<<"FAILED: "<<e.what()<<'\n';return 1;}

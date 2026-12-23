@@ -5,7 +5,7 @@
 ## 当前支持
 
 - GGUF v2/v3 检查：显示架构、张量名称/形状/量化类型和参数量。检查和推理是分开的；`--inspect` 可用于非 Nanbeige 架构，但文件中的张量量化类型仍须属于当前解析器支持的范围（F32、F16、Q4_K、Q6_K）。`--inspect` 成功不代表可运行推理。
-- 推理支持：Nanbeige 和 Qwen3.5 text-only 架构；GGUF 张量类型 F32、F16、Q4_K、Q6_K；所有张量范围会在加载时校验。Qwen3.5 当前使用独立的混合 DeltaNet/full-attention 管线，暂不支持图像输入和 INT8 matvec。
+- 推理支持：Nanbeige 和 Qwen3.5 text-only 架构；GGUF 张量类型 F32、F16、Q4_K、Q6_K；所有张量范围会在加载时校验。Qwen3.5 当前使用独立的混合 DeltaNet/full-attention 管线，支持实验性 INT8 matvec；暂不支持图像输入。
 - Nanbeige 架构：22 个物理层、`num_loops=2`、GQA、RMSNorm、RoPE、SwiGLU、因果 Attention、每个逻辑层独立 KV Cache。
 - GGUF 里的 llama SentencePiece tokenizer：UTF-8、metaspace、byte fallback、控制 token。
 - 贪心和温度采样、聊天模板的单轮 user prompt、CSV 激活 trace。
@@ -57,7 +57,7 @@ Nanbeige4.3-3B-Uncensored-Q4_K_M.gguf
 .\build\ainfer.exe --raw --prompt "1+1=" --max-tokens 4 --ctx 32 --threads 8 --int8-matvec
 ```
 
-这是速度实验选项，不默认开启。它会引入激活量化误差；当前实际模型首 token 的最大 logits 绝对误差约为 0.33，最终输出在短样本中与 FP32 路径一致；INT8 workspace 已在 Model 内复用，Q/K/V 和 gate/up 不重复量化同一输入。应以更长 prompt、不同任务和生成质量测试为准。详细口径见 [docs/int8-matvec.md](docs/int8-matvec.md)。
+这是速度实验选项，不默认开启。它会引入激活量化误差；当前实际模型首 token 的最大 logits 绝对误差约为 0.33，最终输出在短样本中与 FP32 路径一致；INT8 workspace 会在对应 pipeline 内复用，Q/K/V 和 gate/up 等共享输入的 projection 使用 fused INT8 路径。应以更长 prompt、不同任务和生成质量测试为准。详细口径见 [docs/int8-matvec.md](docs/int8-matvec.md)。
 
 要判断计算吞吐还是内存带宽，可运行 [tools/roofline-benchmark.ps1](tools/roofline-benchmark.ps1) 做 1/2/4/8/16 线程扩展性实验；本机结果见 [build/roofline-benchmark.md](build/roofline-benchmark.md)。
 
@@ -122,4 +122,4 @@ cmake --build --preset debug -j 8
 
 这些是短样本、当前标量路径的运行记录，不代表稳定吞吐基准。尚未对真实模型所有中间张量与外部成熟引擎逐层对齐；独立 dense fixture 和量化格式测试为当前数值验证范围。
 
-> Qwen3.5 GGUF 已可用 `--inspect`、`--raw` 或聊天模式运行 text-only 推理；视觉输入、工具调用和 INT8 matvec 尚未接入。
+> Qwen3.5 GGUF 已可用 `--inspect`、`--raw` 或聊天模式运行 text-only 推理；视觉输入和工具调用尚未接入；Qwen3.5 已接入实验性 INT8 matvec。

@@ -363,6 +363,36 @@ ctest --test-dir build --output-on-failure
 100% tests passed out of 5
 ```
 
+## 6.1 INT8 matvec 路径
+
+Qwen3.5 现在复用了 Ainfer 的实验性 activation-INT8 matvec 内核：
+
+```text
+FP32 activation
+  -> per-32-element dynamic INT8 quantization
+  -> Q4_K / Q6_K weight dot product
+  -> scale / zero-point correction
+  -> FP32 output
+```
+
+实现要点：
+
+- 只对 Q4_K/Q6_K weight projection 使用 INT8 路径。
+- F32/F16 projection 自动回退到普通 matvec。
+- DeltaNet 的 `qkv/gate/alpha/beta` 共享输入时使用 fused INT8 projection。
+- Full-attention 的 Q/K/V 共享输入时使用 fused INT8 projection。
+- FFN 的 gate/up 共享输入时使用 fused INT8 projection。
+- `--int8-rows-per-tile 2` 和 `--int8-rows-per-tile 4` 均可用。
+- INT8 workspace 在 `Qwen35Pipeline` 内复用。
+
+命令示例：
+
+```powershell
+.\build\ainfer.exe --model .\Qwen3.5-4B-Claude-4.6-Opus-Reasoning-Distilled-v2-heretic.Q4_K_M.gguf `
+    --raw --prompt "2+2=" --ctx 32 --max-tokens 1 --threads 8 --temperature 0 --int8-matvec
+```
+
+当前测试会同时验证 FP32 和 INT8 路径的 `2+2=` top-1 sentinel。INT8 路径仍属于速度实验，尚未完成长 prompt、长上下文和完整 logits 误差评估。
 ## 7. 当前限制
 
 当前实现已经可以运行 Qwen3.5 text-only 推理，但仍有以下限制：
@@ -373,7 +403,7 @@ ctest --test-dir build --output-on-failure
 - 不支持视觉输入。
 - 不支持工具调用。
 - 不支持 Qwen3.5 的 multimodal RoPE / image path。
-- 不支持 Qwen3.5 INT8 matvec。
+- Qwen3.5 INT8 matvec 已接入，但仍属于实验性路径。
 - 当前 full-attention context 上限受 Ainfer 的运行时限制，仍不是完整的 262144 token 生产路径。
 - tokenizer 的 chat template 是当前实现的简化单轮路径，不是完整 Jinja 模板执行器。
 
