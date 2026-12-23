@@ -123,6 +123,20 @@ Qwen35Pipeline::Qwen35Pipeline(const Gguf& f,size_t context,size_t threads,const
     x_.resize(h); norm_.resize(h); projection_.resize(h); q_.resize(qwidth*2);
     k_.resize(kvwidth); v_.resize(kvwidth); attn_.resize(qwidth); gate_values_.resize(cfg_.intermediate);
     up_.resize(cfg_.intermediate); logits_.resize(cfg_.vocab);
+    // Allocate all per-forward scratch once.  These vectors are reused across
+    // layers/tokens; only their contents change during forward().
+    const size_t key_width=cfg_.ssm_group_count*cfg_.ssm_state_size;
+    const size_t value_heads=cfg_.ssm_inner_size/cfg_.ssm_state_size;
+    const size_t ssm_total=2*key_width+cfg_.ssm_inner_size;
+    ssm_qkv_.resize(ssm_total);
+    ssm_z_.resize(cfg_.ssm_inner_size);
+    ssm_alpha_.resize(value_heads);
+    ssm_beta_.resize(value_heads);
+    ssm_activated_.resize(ssm_total);
+    ssm_y_.resize(cfg_.ssm_inner_size);
+    ssm_predicted_.resize(cfg_.ssm_state_size);
+    ssm_delta_.resize(cfg_.ssm_state_size);
+    full_qg_.resize(qwidth*2);
     const size_t int8_width=std::max({cfg_.hidden,cfg_.intermediate,cfg_.heads*cfg_.head_dim,cfg_.ssm_inner_size});
     int8_quant_.resize(int8_width);
     int8_scales_.resize((int8_width+31)/32);
@@ -214,11 +228,14 @@ const std::vector<float>& Qwen35Pipeline::forward(int token,bool compute_logits)
             rms(x_,l.attn_w,cfg_.eps,norm_);
             if(l.linear) {
                 const size_t total=2*key_width+cfg_.ssm_inner_size;
-                std::vector<float> qkv(total), z(cfg_.ssm_inner_size), alpha(value_heads), beta(value_heads);
+                auto& qkv=ssm_qkv_;
+                auto& z=ssm_z_;
+                auto& alpha=ssm_alpha_;
+                auto& beta=ssm_beta_;
                 std::array<MatVecOutput,4> tasks{{{l.qkv,qkv},{l.gate,z},{l.alpha,alpha},{l.beta,beta}}};
                 project_fused(tasks,norm_);
                 const size_t history=cfg_.ssm_conv_kernel-1;
-                std::vector<float> activated(total);
+                auto& activated=ssm_activated_;
                 const float* convw=reinterpret_cast<const float*>(l.conv->data);
                 for(size_t c=0;c<total;++c) {
                     float sum=0;const float* hist=l.conv_history.data()+c*history;
@@ -237,7 +254,9 @@ const std::vector<float>& Qwen35Pipeline::forward(int token,bool compute_logits)
                 for(float& value:q)value*=q_scale;
                 const float* alog=reinterpret_cast<const float*>(l.a_log->data);
                 const float* dt=reinterpret_cast<const float*>(l.dt_bias->data);
-                std::vector<float> y(cfg_.ssm_inner_size), predicted(cfg_.ssm_state_size), delta(cfg_.ssm_state_size);
+                auto& y=ssm_y_;
+                auto& predicted=ssm_predicted_;
+                auto& delta=ssm_delta_;
                 for(size_t vh=0;vh<value_heads;++vh) {
                     const size_t kh=vh%cfg_.ssm_group_count;
                     // GGUF stores ssm_a as the already transformed negative decay
@@ -280,7 +299,7 @@ const std::vector<float>& Qwen35Pipeline::forward(int token,bool compute_logits)
                 project(*l.ssm_out,y,projection_);
                 for(size_t i=0;i<cfg_.hidden;++i)x_[i]+=projection_[i];
             } else {
-                std::vector<float> qg(2*qwidth);
+                auto& qg=full_qg_;
                 std::array<MatVecOutput,3> tasks{{{l.q,qg},{l.k,k_},{l.v,v_}}};
                 project_fused(tasks,norm_);
                 // attn_q is laid out per head as [Q_head, gate_head], not

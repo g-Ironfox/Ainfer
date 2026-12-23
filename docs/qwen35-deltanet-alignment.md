@@ -393,6 +393,42 @@ FP32 activation
 ```
 
 当前测试会同时验证 FP32 和 INT8 路径的 `2+2=` top-1 sentinel。INT8 路径仍属于速度实验，尚未完成长 prompt、长上下文和完整 logits 误差评估。
+
+## 6.2 Nanbeige 对比基准
+
+为避免把不同脚本、不同 prompt 和不同线程数混在一起，使用同一个 `ainfer.exe` 做了公平对比：
+
+- 日期：2026-12-23
+- 模型：Nanbeige 4.3 3B Q4_K_M vs Qwen3.5 4B Q4_K_M
+- raw prompt：`2+2=`
+- 线程：8
+- context：32
+- max tokens：8
+- 每个模式先 warm-up 1 次，再测量 3 次
+- INT8：`--int8-matvec --int8-rows-per-tile 2`
+
+测得的平均值如下；Windows CPU 的频率/调度会造成较明显抖动，因此这些数字应看作本机当前运行的参考值，而不是硬件上限：
+
+| 模型 | 模式 | Prefill | Decode |
+|---|---:|---:|---:|
+| Nanbeige 4.3 3B | FP32 | 1.28 tok/s | 1.13 tok/s |
+| Nanbeige 4.3 3B | INT8 | 5.17 tok/s | 5.02 tok/s |
+| Qwen3.5 4B | FP32 | 1.74 tok/s | 1.72 tok/s |
+| Qwen3.5 4B | INT8 | 6.88 tok/s | 7.64 tok/s |
+
+原始数据和图：
+
+- `build/model-comparison-benchmark.csv`
+- `build/model-comparison-benchmark.png`
+
+理论上，Nanbeige 的 `22 layers × 2 loops = 44` 次完整 dense block；Qwen3.5 是 `24` 个 DeltaNet block 加 `8` 个 full-attention block。按当前 GGUF 的矩阵形状粗略估算、暂不计 elementwise 和 attention 序列项：
+
+```text
+Nanbeige: 约 6.30B weight MAC/token（加 logits projection 约 6.81B）
+Qwen3.5: 约 3.57B weight MAC/token（加 logits projection 约 4.20B）
+```
+
+所以“Qwen3.5 block 数是 32”并不等于它比 Nanbeige loop 模型计算量更大；loop 会把 Nanbeige 的完整投影和 FFN 重复两遍。Qwen3.5 的 DeltaNet recurrent state 虽然逻辑上是 `32 × 128 × 128`，但 decode 时是小矩阵的 recurrent update，并没有把它当成一次 full attention 做 `context × context` 的计算。
 ## 7. 当前限制
 
 当前实现已经可以运行 Qwen3.5 text-only 推理，但仍有以下限制：

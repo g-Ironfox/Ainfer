@@ -47,6 +47,11 @@ private:
     const Tensor *embedding_=nullptr,*output_=nullptr;
     std::vector<Layer> layers_;
     std::vector<float> output_norm_,x_,norm_,projection_,q_,k_,v_,attn_,gate_values_,up_,logits_;
+    // Forward scratch is allocated once and reused for every token/layer.  Qwen3.5
+    // decode is single-threaded at the pipeline level, so these buffers are safe to
+    // share across layers and avoid repeated heap allocation in forward().
+    std::vector<float> ssm_qkv_,ssm_z_,ssm_alpha_,ssm_beta_,ssm_activated_;
+    std::vector<float> ssm_y_,ssm_predicted_,ssm_delta_,full_qg_;
     std::ofstream trace_;
     Profile* profile_=nullptr;
     Explain* explain_=nullptr;
