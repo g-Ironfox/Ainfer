@@ -54,6 +54,8 @@ MiniCPM5Pipeline::MiniCPM5Pipeline(const Gguf& f,size_t context,size_t threads,c
     const size_t qwidth=heads_*head_dim_,kvwidth=kv_heads_*head_dim_;
     x_.resize(hidden_); norm_.resize(hidden_); q_gate_.resize(qwidth); q_.resize(qwidth); k_.resize(kvwidth); v_.resize(kvwidth); attn_.resize(qwidth); projection_.resize(hidden_); gate_.resize(ff_); up_.resize(ff_); ffn_out_.resize(hidden_); logits_.resize(vocab_); router_.resize(experts_);
     expert_gate_.resize(expert_ff_); expert_up_.resize(expert_ff_); expert_out_.resize(hidden_); shared_gate_.resize(expert_ff_); shared_up_.resize(expert_ff_); shared_out_.resize(hidden_);
+    selected_gate_.resize(top_k_*expert_ff_); selected_up_.resize(top_k_*expert_ff_); selected_out_.resize(top_k_*hidden_);
+    selected_int8_quant_.resize(top_k_*expert_ff_); selected_int8_scales_.resize(top_k_*expert_ff_/32); selected_int8_sum16_.resize(top_k_*expert_ff_/16);
     const size_t int8_width=std::max({hidden_,heads_*head_dim_,kv_heads_*head_dim_,ff_,expert_ff_,experts_}); int8_quant_.resize(int8_width); int8_scales_.resize(int8_width/32); int8_sum16_.resize(int8_width/16); expert_int8_quant_.resize(expert_ff_); expert_int8_scales_.resize(expert_ff_/32); expert_int8_sum16_.resize(expert_ff_/16);
     if(!trace_path.empty()){trace_.open(trace_path);if(!trace_)throw std::runtime_error("cannot open trace file");trace_<<"position,layer,stage,rms,max_abs,first_0,first_1,first_2,first_3\n"<<std::setprecision(9);}
 }
@@ -62,7 +64,7 @@ std::vector<float> MiniCPM5Pipeline::norm_weight(const std::string& n,size_t siz
 size_t MiniCPM5Pipeline::kv_bytes() const { size_t b=0;for(const auto& l:layers_)b+=(l.keys.capacity()+l.values.capacity())*sizeof(float);return b; }
 void MiniCPM5Pipeline::reset(){position_=0;for(auto&l:layers_){std::fill(l.keys.begin(),l.keys.end(),0);std::fill(l.values.begin(),l.values.end(),0);}}
 void MiniCPM5Pipeline::configure(const PipelineOptions& o){int8_matvec_=o.int8_matvec; demand_paging_=o.demand_paging && profile_==nullptr;}
-void MiniCPM5Pipeline::set_profile(Profile* p){profile_=p;if(!p)return;p->memory("model file mapping",file_.file_bytes(),"只读 GGUF 文件映射；按需分页模式下仅访问页驻留");p->memory("KV cache",kv_bytes(),"FP32 attention K/V cache");p->memory("activation buffers",uint64_t((x_.capacity()+norm_.capacity()+q_gate_.capacity()+q_.capacity()+k_.capacity()+v_.capacity()+attn_.capacity()+projection_.capacity()+ffn_out_.capacity()+logits_.capacity()+router_.capacity()+expert_gate_.capacity()+expert_up_.capacity()+expert_out_.capacity()+shared_gate_.capacity()+shared_up_.capacity()+shared_out_.capacity())*sizeof(float)+int8_quant_.capacity()*sizeof(int8_t)+int8_scales_.capacity()*sizeof(float)+int8_sum16_.capacity()*sizeof(int32_t)+expert_int8_quant_.capacity()*sizeof(int8_t)+expert_int8_scales_.capacity()*sizeof(float)+expert_int8_sum16_.capacity()*sizeof(int32_t)),"持久激活缓冲");}
+void MiniCPM5Pipeline::set_profile(Profile* p){profile_=p;if(!p)return;p->memory("model file mapping",file_.file_bytes(),"只读 GGUF 文件映射；按需分页模式下仅访问页驻留");p->memory("KV cache",kv_bytes(),"FP32 attention K/V cache");p->memory("activation buffers",uint64_t((x_.capacity()+norm_.capacity()+q_gate_.capacity()+q_.capacity()+k_.capacity()+v_.capacity()+attn_.capacity()+projection_.capacity()+ffn_out_.capacity()+logits_.capacity()+router_.capacity()+expert_gate_.capacity()+expert_up_.capacity()+expert_out_.capacity()+shared_gate_.capacity()+shared_up_.capacity()+shared_out_.capacity())*sizeof(float)+int8_quant_.capacity()*sizeof(int8_t)+int8_scales_.capacity()*sizeof(float)+int8_sum16_.capacity()*sizeof(int32_t)+expert_int8_quant_.capacity()*sizeof(int8_t)+expert_int8_scales_.capacity()*sizeof(float)+expert_int8_sum16_.capacity()*sizeof(int32_t)+(selected_gate_.capacity()+selected_up_.capacity()+selected_out_.capacity())*sizeof(float)+selected_int8_quant_.capacity()*sizeof(int8_t)+selected_int8_scales_.capacity()*sizeof(float)+selected_int8_sum16_.capacity()*sizeof(int32_t)),"持久激活缓冲");}
 void MiniCPM5Pipeline::trace(const char* name,int layer,std::span<const float> v){if(!trace_.is_open())return;double ss=0;float ma=0;for(float x:v){if(!std::isfinite(x))throw std::runtime_error(std::string("non-finite activation in ")+name);ss+=double(x)*x;ma=std::max(ma,std::abs(x));}trace_<<position_<<','<<layer<<','<<name<<','<<std::sqrt(ss/std::max<size_t>(1,v.size()))<<','<<ma;for(size_t i=0;i<4;++i)trace_<<','<<(i<v.size()?v[i]:0);trace_<<'\n';}
 void MiniCPM5Pipeline::matvec(const Tensor& t,std::span<const float> in,std::span<float> out){
     const size_t rows=t.elements()/size_t(t.shape.at(0)); if(out.size()!=rows)throw std::invalid_argument("matvec output size mismatch");
@@ -101,21 +103,13 @@ void MiniCPM5Pipeline::moe(const Layer& l,std::span<const float> in,int layer) {
         std::copy(shared_out_.begin(),shared_out_.end(),ffn_out_.begin());
     });
     stage("moe_selected", [&] {
-        // The selected-expert tensors are rank-3 GGUF tensors, but each
-        // expert slice is still a contiguous sequence of matvec rows.  Reuse
-        // one INT8 activation quantization across gate and up, then quantize
-        // the gated intermediate once before the down projection.
+        // Batch all selected experts' gate/up projections into one pool dispatch.
         const bool use_int8 = int8_matvec_;
-        if (use_int8) {
-            if (in.empty() || in.size() % 32 || expert_ff_ % 32)
-                throw std::invalid_argument("MiniCPM5 INT8 MoE requires widths divisible by 32");
-            quantize_int8(in,
-                std::span<int8_t>(int8_quant_.data(),in.size()),
-                std::span<float>(int8_scales_.data(),in.size()/32),
-                std::span<int32_t>(int8_sum16_.data(),in.size()/16));
-        }
+        if (use_int8 && (in.empty() || in.size()%32 || expert_ff_%32))
+            throw std::invalid_argument("MiniCPM5 INT8 MoE requires widths divisible by 32");
         auto expert_view = [](const Tensor& tensor,size_t expert,size_t rows) {
-            Tensor view=tensor;
+            Tensor view;
+            view.name=tensor.name; view.type=tensor.type;
             const size_t row_bytes=tensor.row_bytes();
             const size_t expert_bytes=rows*row_bytes;
             view.shape={tensor.shape[0],uint64_t(rows)};
@@ -124,42 +118,63 @@ void MiniCPM5Pipeline::moe(const Layer& l,std::span<const float> in,int layer) {
             view.bytes=expert_bytes;
             return view;
         };
-        for(size_t ei=0;ei<top_k_;++ei){
-            const size_t e=size_t(ids[ei]);
-            Tensor gate_view=expert_view(*l.exp_gate,e,expert_ff_);
-            Tensor up_view=expert_view(*l.exp_up,e,expert_ff_);
-            std::array<MatVecOutput,2> gate_up_tasks{{
-                {&gate_view,std::span<float>(expert_gate_)},
-                {&up_view,std::span<float>(expert_up_)}
-            }};
-            if (use_int8) {
-                matvec_int8_quantized_fused(gate_up_tasks,
-                    std::span<const int8_t>(int8_quant_.data(),in.size()),
-                    std::span<const float>(int8_scales_.data(),in.size()/32),
-                    std::span<const int32_t>(int8_sum16_.data(),in.size()/16),pool_);
-            } else {
-                matvec_fused(gate_up_tasks,in,pool_);
-            }
-            for(size_t j=0;j<expert_ff_;++j)
-                expert_gate_[j]=expert_gate_[j]/(1+std::exp(-expert_gate_[j]))*expert_up_[j];
-            if (use_int8) {
-                quantize_int8(std::span<const float>(expert_gate_.data(),expert_gate_.size()),
-                    std::span<int8_t>(expert_int8_quant_.data(),expert_gate_.size()),
-                    std::span<float>(expert_int8_scales_.data(),expert_gate_.size()/32),
-                    std::span<int32_t>(expert_int8_sum16_.data(),expert_gate_.size()/16));
-            }
-            Tensor down_view=expert_view(*l.exp_down,e,hidden_);
-            if (use_int8) {
-                matvec_int8_quantized(down_view,
-                    std::span<const int8_t>(expert_int8_quant_.data(),expert_gate_.size()),
-                    std::span<const float>(expert_int8_scales_.data(),expert_gate_.size()/32),
-                    std::span<const int32_t>(expert_int8_sum16_.data(),expert_gate_.size()/16),
-                    expert_out_,pool_);
-            } else {
-                matvec(down_view,expert_gate_,expert_out_);
-            }
-            for(size_t j=0;j<hidden_;++j)ffn_out_[j]+=w[ei]*expert_out_[j];
+        if (use_int8) {
+            quantize_int8(in,
+                std::span<int8_t>(int8_quant_.data(),in.size()),
+                std::span<float>(int8_scales_.data(),in.size()/32),
+                std::span<int32_t>(int8_sum16_.data(),in.size()/16));
         }
+        std::vector<Tensor> gate_views,up_views;
+        std::vector<MatVecOutput> gate_up_tasks;
+        gate_views.reserve(top_k_); up_views.reserve(top_k_); gate_up_tasks.reserve(top_k_*2);
+        for(size_t ei=0;ei<top_k_;++ei) {
+            const size_t expert=size_t(ids[ei]), base=ei*expert_ff_;
+            gate_views.push_back(expert_view(*l.exp_gate,expert,expert_ff_));
+            up_views.push_back(expert_view(*l.exp_up,expert,expert_ff_));
+            gate_up_tasks.push_back({&gate_views.back(),std::span<float>(selected_gate_).subspan(base,expert_ff_)});
+            gate_up_tasks.push_back({&up_views.back(),std::span<float>(selected_up_).subspan(base,expert_ff_)});
+        }
+        if (use_int8) {
+            matvec_int8_quantized_fused(gate_up_tasks,
+                std::span<const int8_t>(int8_quant_.data(),in.size()),
+                std::span<const float>(int8_scales_.data(),in.size()/32),
+                std::span<const int32_t>(int8_sum16_.data(),in.size()/16),pool_);
+        } else {
+            matvec_fused(gate_up_tasks,in,pool_);
+        }
+
+        std::vector<Tensor> down_views;
+        down_views.reserve(top_k_);
+        for(size_t ei=0;ei<top_k_;++ei) {
+            const size_t expert=size_t(ids[ei]), base=ei*expert_ff_;
+            auto gate=std::span<float>(selected_gate_).subspan(base,expert_ff_);
+            auto up=std::span<const float>(selected_up_).subspan(base,expert_ff_);
+            for(size_t j=0;j<expert_ff_;++j) gate[j]=gate[j]/(1+std::exp(-gate[j]))*up[j];
+            if (use_int8) {
+                quantize_int8(gate,
+                    std::span<int8_t>(selected_int8_quant_).subspan(base,expert_ff_),
+                    std::span<float>(selected_int8_scales_).subspan(ei*(expert_ff_/32),expert_ff_/32),
+                    std::span<int32_t>(selected_int8_sum16_).subspan(ei*(expert_ff_/16),expert_ff_/16));
+            }
+            down_views.push_back(expert_view(*l.exp_down,expert,hidden_));
+        }
+        pool_.parallel_for(top_k_*hidden_,[&](size_t begin,size_t end) {
+            for(size_t task=begin;task<end;++task) {
+                const size_t ei=task/hidden_, row=task%hidden_;
+                if (use_int8) {
+                    selected_out_[task]=dot_row_int8(down_views[ei],row,
+                        selected_int8_quant_.data()+ei*expert_ff_,
+                        selected_int8_scales_.data()+ei*(expert_ff_/32),
+                        selected_int8_sum16_.data()+ei*(expert_ff_/16));
+                } else {
+                    selected_out_[task]=dot_row(down_views[ei],row,
+                        selected_gate_.data()+ei*expert_ff_);
+                }
+            }
+        });
+        for(size_t ei=0;ei<top_k_;++ei)
+            for(size_t j=0;j<hidden_;++j)
+                ffn_out_[j]+=w[ei]*selected_out_[ei*hidden_+j];
     });
 }
 const std::vector<float>& MiniCPM5Pipeline::forward(int token,bool compute_logits){

@@ -33,6 +33,8 @@ private:
     std::vector<Layer> layers_; std::vector<float> x_,norm_,q_gate_,q_,k_,v_,attn_,projection_,gate_,up_,ffn_out_,logits_,router_;
     std::vector<float> expert_gate_,expert_up_,expert_out_,shared_gate_,shared_up_,shared_out_;
     std::vector<int8_t> int8_quant_,expert_int8_quant_; std::vector<float> int8_scales_,expert_int8_scales_; std::vector<int32_t> int8_sum16_,expert_int8_sum16_;
+    std::vector<float> selected_gate_,selected_up_,selected_out_;
+    std::vector<int8_t> selected_int8_quant_; std::vector<float> selected_int8_scales_; std::vector<int32_t> selected_int8_sum16_;
     std::ofstream trace_; Profile* profile_=nullptr; Explain* explain_=nullptr; bool int8_matvec_=false, demand_paging_=false;
     void trace(const char*,int,std::span<const float>);
     const Tensor* checked(const std::string&,std::initializer_list<uint64_t>) const;
