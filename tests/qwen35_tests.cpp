@@ -63,6 +63,22 @@ int main(int argc,char**argv){
             int8_batch_max_diff=std::max(int8_batch_max_diff,std::abs(int8_batch_logits[i]-int8_sequential_logits[i]));
         }
         if(int8_batch_max_diff>1.0e-4f) throw std::runtime_error("Qwen INT8 batch prefill max logit diff="+std::to_string(int8_batch_max_diff));
+
+        // Cross the 16-token batch tile boundary. The second tile starts at
+        // absolute position 16 and needs score scratch sized to the full KV prefix.
+        auto tiled_int8=create_pipeline(file,32,2);
+        tiled_int8->configure(PipelineOptions{true,2});
+        std::vector<int> tiled_tokens(17,arithmetic.front());
+        tiled_int8->reset();
+        std::vector<float> tiled_sequential;
+        for(int token:tiled_tokens)tiled_sequential=tiled_int8->forward(token);
+        tiled_int8->reset();
+        const auto& tiled_batch=tiled_int8->forward_batch(tiled_tokens);
+        if(tiled_int8->position()!=tiled_tokens.size() || tiled_batch.size()!=tiled_sequential.size())
+            throw std::runtime_error("Qwen INT8 tiled batch prefill state/logit shape mismatch");
+        for(size_t i=0;i<tiled_batch.size();++i)
+            if(!std::isfinite(tiled_batch[i]) || std::abs(tiled_batch[i]-tiled_sequential[i])>1.0e-4f)
+                throw std::runtime_error("Qwen INT8 tiled batch prefill differs from token-wise execution");
         std::cout<<"Qwen3.5 text pipeline smoke test passed: tokenizer, factory, one-step logits, reset, batch prefill\n";
         return 0;
     }catch(const std::exception&e){std::cerr<<"FAILED: "<<e.what()<<'\n';return 1;}

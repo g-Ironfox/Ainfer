@@ -443,7 +443,7 @@ const std::vector<float>& Qwen35Pipeline::forward_batch(std::span<const int> tok
                         std::span<const float>(layer.keys.data(),live),std::span<const float>(layer.values.data(),live),
                         cfg_.heads,cfg_.kv_heads,cfg_.head_dim,abs_first+b+1,
                         std::span<float>(attn.data()+b*qwidth,qwidth),pool_,nullptr,
-                        std::span<float>(attention_scores_.data(),cfg_.heads*(position_+b+1)));
+                        std::span<float>(attention_scores_.data(),cfg_.heads*(abs_first+b+1)));
                     const float* qgb=qg.data()+b*2*qwidth;
                     for(size_t h=0;h<cfg_.heads;++h)for(size_t j=0;j<cfg_.head_dim;++j) {
                         const size_t ix=h*cfg_.head_dim+j;
