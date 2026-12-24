@@ -5,7 +5,7 @@
 ## 当前支持
 
 - GGUF v2/v3 检查：显示架构、张量名称/形状/量化类型和参数量。检查和推理是分开的；`--inspect` 可用于非 Nanbeige 架构，但文件中的张量量化类型仍须属于当前解析器支持的范围（F32、F16、BF16、Q8_0、Q4_K、Q5_K、Q6_K、IQ3_XXS、IQ3_S、IQ4_XS）。`--inspect` 成功不代表可运行推理。
-- 推理支持：Nanbeige、Qwen3.5 text-only、MiniCPM5-MoE 和 LFM2-MoE text-only 架构。LFM2-MoE 支持 shortconv/GQA 混合层、前置 dense SwiGLU 和后续 sigmoid top-k MoE（text-only）。MiniCPM5 管线实现标准 GQA/RoPE、q-gate attention、首层 dense SwiGLU、后续 grouped top-k MoE（16/160 experts）和 shared expert；支持 GGUF F32、F16、BF16、Q8_0、Q4_K、Q5_K、Q6_K、IQ3_XXS、IQ3_S、IQ4_XS 张量。Qwen3.5 和 MiniCPM5 支持实验性 INT8 matvec；暂不支持图像输入。
+- 推理支持：Nanbeige、Qwen3.5 text-only、MiniCPM5-MoE 和 LFM2-MoE text-only 架构。LFM2-MoE 支持 shortconv/GQA 混合层、前置 dense SwiGLU 和后续 sigmoid top-k MoE（text-only）。MiniCPM5 管线实现标准 GQA/RoPE、q-gate attention、首层 dense SwiGLU、后续 grouped top-k MoE（16/160 experts）和 shared expert；支持 GGUF F32、F16、BF16、Q8_0、Q4_K、Q5_K、Q6_K、IQ3_XXS、IQ3_S、IQ4_XS 张量。Qwen3.5、MiniCPM5 和 LFM2-MoE 支持实验性 INT8 matvec；暂不支持图像输入。
 - Nanbeige 架构：22 个物理层、`num_loops=2`、GQA、RMSNorm、RoPE、SwiGLU、因果 Attention、每个逻辑层独立 KV Cache。
 - GGUF 里的 llama SentencePiece tokenizer：UTF-8、metaspace、byte fallback、控制 token。
 - 贪心和温度采样、聊天模板的单轮 user prompt、CSV 激活 trace。
@@ -75,7 +75,7 @@ MiniCPM5 还可以用 `--demand-paging` 在每个 Transformer 层结束后主动
 .\build\ainfer.exe --raw --prompt "1+1=" --max-tokens 4 --ctx 32 --threads 8 --int8-matvec
 ```
 
-这是速度实验选项，不默认开启。它会引入激活量化误差；当前 Qwen3.5 路径支持 fused INT8 projection，MiniCPM5 路径也会复用 INT8 workspace，并覆盖 Q8_0、Q4_K、Q5_K、Q6_K、IQ3_XXS、IQ3_S、IQ4_XS、BF16 和 F32/F16 权重的矩阵乘法。应以更长 prompt、不同任务和生成质量测试为准。详细口径见 [docs/int8-matvec.md](docs/int8-matvec.md)。
+这是速度实验选项，不默认开启。它会引入激活量化误差；当前 Qwen3.5 路径支持 fused INT8 projection；LFM2-MoE 对大体积 routed expert 矩阵和 tied 词表投影使用 INT8，以避免改变 shortconv/attention 后续专家路由；MiniCPM5 路径也会复用 INT8 workspace，并覆盖 Q8_0、Q4_K、Q5_K、Q6_K、IQ3_XXS、IQ3_S、IQ4_XS、BF16 和 F32/F16 权重的矩阵乘法。应以更长 prompt、不同任务和生成质量测试为准。详细口径见 [docs/int8-matvec.md](docs/int8-matvec.md)。
 
 要判断计算吞吐还是内存带宽，可运行 [tools/roofline-benchmark.ps1](tools/roofline-benchmark.ps1) 做 1/2/4/8/16 线程扩展性实验；本机结果见 [build/roofline-benchmark.md](build/roofline-benchmark.md)。
 

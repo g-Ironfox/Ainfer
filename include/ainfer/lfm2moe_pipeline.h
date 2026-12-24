@@ -34,10 +34,12 @@ private:
     std::vector<Layer> layers_;
     std::vector<float> x_,norm_,proj3_,q_,k_,v_,attn_,projection_,gate_,up_,ffn_out_,logits_,router_,conv_mid_,conv_out_;
     std::vector<int> expert_ids_; std::vector<float> expert_weights_,selected_gate_,selected_up_,selected_out_;
-    std::ofstream trace_; Profile* profile_=nullptr; Explain* explain_=nullptr; bool int8_matvec_=false,demand_paging_=false;
+    std::vector<int8_t> int8_quant_; std::vector<float> int8_scales_; std::vector<int32_t> int8_sum16_;
+    std::ofstream trace_; Profile* profile_=nullptr; Explain* explain_=nullptr; bool int8_matvec_=false,demand_paging_=false; size_t int8_rows_per_tile_=2;
     const Tensor* checked(const std::string&,std::initializer_list<uint64_t>) const;
     std::vector<float> norm_weight(const std::string&,size_t) const;
     void matvec(const Tensor&,std::span<const float>,std::span<float>);
+    void matvec_fused(std::span<const MatVecOutput>,std::span<const float>);
     void conv_forward(Layer&,std::span<const float>);
     void moe(const Layer&,std::span<const float>);
     void trace(const char*,int,std::span<const float>);

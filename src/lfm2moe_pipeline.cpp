@@ -29,6 +29,13 @@ void rms_head(std::span<float> x,std::span<const float> weight,float eps) {
     for(size_t i=0;i<x.size();++i)x[i]*=scale*weight[i];
 }
 float sigmoid(float x){return 1.0f/(1.0f+std::exp(-x));}
+bool lfm_int8_weight(const Tensor& t) {
+    // Quantizing the attention/shortconv projections can perturb later top-k
+    // expert choices. Keep those projections FP32; the large routed expert
+    // matrices and tied vocabulary projection retain most of the speed benefit.
+    return t.type==12||t.type==14 ?
+        (t.name.find("_exps.weight")!=std::string::npos || t.name=="token_embd.weight") : false;
+}
 }
 Lfm2MoePipeline::Lfm2MoePipeline(const Gguf& f,size_t context,size_t threads,const std::filesystem::path& trace_path)
     :file_(f),context_(context),pool_(threads) {
@@ -82,6 +89,9 @@ Lfm2MoePipeline::Lfm2MoePipeline(const Gguf& f,size_t context,size_t threads,con
     attn_.resize(heads_*head_dim_); projection_.resize(hidden_); gate_.resize(std::max(ff_,expert_ff_)); up_.resize(std::max(ff_,expert_ff_)); ffn_out_.resize(hidden_);
     logits_.resize(vocab_); router_.resize(experts_); conv_mid_.resize(hidden_); conv_out_.resize(hidden_);
     selected_gate_.resize(top_k_*expert_ff_); selected_up_.resize(top_k_*expert_ff_); selected_out_.resize(top_k_*hidden_);
+    const size_t int8_width=std::max({hidden_,heads_*head_dim_,kv_heads_*head_dim_,ff_,expert_ff_});
+    int8_quant_.resize(int8_width); int8_scales_.resize((int8_width+31)/32); int8_sum16_.resize((int8_width+15)/16);
+
     if(!trace_path.empty()) { trace_.open(trace_path); if(!trace_)throw std::runtime_error("cannot open LFM2-MoE trace"); trace_<<"position,layer,stage,index,value\n"; }
 }
 const Tensor* Lfm2MoePipeline::checked(const std::string& n,std::initializer_list<uint64_t> shape) const {
@@ -90,7 +100,24 @@ const Tensor* Lfm2MoePipeline::checked(const std::string& n,std::initializer_lis
 std::vector<float> Lfm2MoePipeline::norm_weight(const std::string& n,size_t size) const { auto*t=checked(n,{size});std::vector<float> v(size);dequantize_row(*t,0,v.data());return v; }
 void Lfm2MoePipeline::matvec(const Tensor& t,std::span<const float> in,std::span<float> out) {
     const size_t rows=size_t(t.shape.at(1)); if(t.shape.at(0)!=in.size()||rows!=out.size())throw std::invalid_argument("LFM2-MoE matvec shape mismatch");
+    if(int8_matvec_&&lfm_int8_weight(t)&&!in.empty()&&in.size()%32==0) {
+        quantize_int8(in,std::span<int8_t>(int8_quant_.data(),in.size()),
+            std::span<float>(int8_scales_.data(),in.size()/32),std::span<int32_t>(int8_sum16_.data(),in.size()/16));
+        matvec_int8_quantized(t,std::span<const int8_t>(int8_quant_.data(),in.size()),
+            std::span<const float>(int8_scales_.data(),in.size()/32),std::span<const int32_t>(int8_sum16_.data(),in.size()/16),out,pool_);
+        return;
+    }
     pool_.parallel_for(rows,[&](size_t a,size_t b){for(size_t r=a;r<b;++r)out[r]=dot_row(t,r,in.data());});
+}
+void Lfm2MoePipeline::matvec_fused(std::span<const MatVecOutput> tasks,std::span<const float> in) {
+    if(tasks.empty())return;
+    bool use_int8=int8_matvec_&&!in.empty()&&in.size()%32==0;
+    for(const auto& task:tasks)use_int8=use_int8&&task.weight&&lfm_int8_weight(*task.weight);
+    if(!use_int8){ainfer::matvec_fused(tasks,in,pool_);return;}
+    quantize_int8(in,std::span<int8_t>(int8_quant_.data(),in.size()),
+        std::span<float>(int8_scales_.data(),in.size()/32),std::span<int32_t>(int8_sum16_.data(),in.size()/16));
+    matvec_int8_quantized_fused(tasks,std::span<const int8_t>(int8_quant_.data(),in.size()),
+        std::span<const float>(int8_scales_.data(),in.size()/32),std::span<const int32_t>(int8_sum16_.data(),in.size()/16),pool_,int8_rows_per_tile_);
 }
 void Lfm2MoePipeline::conv_forward(Layer& l,std::span<const float> in) {
     matvec(*l.conv_in,in,proj3_); const size_t h=hidden_,history=conv_kernel_-1;
@@ -119,14 +146,22 @@ void Lfm2MoePipeline::moe(const Layer& l,std::span<const float> in) {
     auto view=[&](const Tensor& t,size_t expert,size_t rows){Tensor v=t;const size_t rb=t.row_bytes(),bytes=rows*rb;v.shape={t.shape[0],uint64_t(rows)};v.data=t.data+expert*bytes;v.bytes=bytes;v.offset+=expert*bytes;return v;};
     std::vector<Tensor> gates,ups,downs;gates.reserve(top_k_);ups.reserve(top_k_);downs.reserve(top_k_);
     for(size_t i=0;i<top_k_;++i){size_t e=size_t(expert_ids_[i]);gates.push_back(view(*l.exp_gate,e,expert_ff_));ups.push_back(view(*l.exp_up,e,expert_ff_));downs.push_back(view(*l.exp_down,e,hidden_));}
-    std::vector<MatVecOutput> tasks;tasks.reserve(top_k_*2);for(size_t i=0;i<top_k_;++i){tasks.push_back({&gates[i],std::span<float>(selected_gate_).subspan(i*expert_ff_,expert_ff_)});tasks.push_back({&ups[i],std::span<float>(selected_up_).subspan(i*expert_ff_,expert_ff_)});}matvec_fused(tasks,in,pool_);
+    std::vector<MatVecOutput> tasks;tasks.reserve(top_k_*2);for(size_t i=0;i<top_k_;++i){tasks.push_back({&gates[i],std::span<float>(selected_gate_).subspan(i*expert_ff_,expert_ff_)});tasks.push_back({&ups[i],std::span<float>(selected_up_).subspan(i*expert_ff_,expert_ff_)});}matvec_fused(tasks,in);
     for(size_t i=0;i<top_k_;++i){auto g=std::span<float>(selected_gate_).subspan(i*expert_ff_,expert_ff_);auto u=std::span<const float>(selected_up_).subspan(i*expert_ff_,expert_ff_);for(size_t j=0;j<expert_ff_;++j)g[j]=g[j]*sigmoid(g[j])*u[j];matvec(downs[i],g,std::span<float>(selected_out_).subspan(i*hidden_,hidden_));}
     std::fill(ffn_out_.begin(),ffn_out_.end(),0);for(size_t i=0;i<top_k_;++i)for(size_t j=0;j<hidden_;++j)ffn_out_[j]+=expert_weights_[i]*selected_out_[i*hidden_+j];
 }
 size_t Lfm2MoePipeline::kv_bytes() const {size_t n=0;for(const auto& l:layers_)n+=(l.keys.capacity()+l.values.capacity()+l.conv_state.capacity())*sizeof(float);return n;}
 void Lfm2MoePipeline::reset(){position_=0;for(auto& l:layers_){std::fill(l.keys.begin(),l.keys.end(),0);std::fill(l.values.begin(),l.values.end(),0);std::fill(l.conv_state.begin(),l.conv_state.end(),0);}}
-void Lfm2MoePipeline::set_profile(Profile* p){profile_=p;}
-void Lfm2MoePipeline::configure(const PipelineOptions& o){if(o.int8_matvec)throw std::invalid_argument("LFM2-MoE INT8 matvec is not implemented");int8_matvec_=false;demand_paging_=o.demand_paging;}
+void Lfm2MoePipeline::set_profile(Profile* p){
+    profile_=p; if(!p)return;
+    p->memory("model file mapping",file_.file_bytes(),"read-only mapped GGUF weights");
+    p->memory("KV and shortconv cache",kv_bytes(),"FP32 attention K/V plus causal shortconv state");
+    p->memory("INT8 activation workspace",int8_quant_.capacity()*sizeof(int8_t)+int8_scales_.capacity()*sizeof(float)+int8_sum16_.capacity()*sizeof(int32_t),"reused dynamic quantization buffers");
+}
+void Lfm2MoePipeline::configure(const PipelineOptions& o){
+    if(o.int8_rows_per_tile!=2&&o.int8_rows_per_tile!=4)throw std::invalid_argument("INT8 rows per tile must be 2 or 4");
+    int8_matvec_=o.int8_matvec;int8_rows_per_tile_=o.int8_rows_per_tile;demand_paging_=o.demand_paging&&profile_==nullptr;
+}
 void Lfm2MoePipeline::trace(const char* stage,int layer,std::span<const float> v){if(!trace_)return;for(size_t i=0;i<std::min<size_t>(v.size(),16);++i)trace_<<position_<<','<<layer<<','<<stage<<','<<i<<','<<v[i]<<'\n';}
 const std::vector<float>& Lfm2MoePipeline::forward(int token,bool compute_logits) {
     if(token<0||size_t(token)>=vocab_) throw std::out_of_range("input token");

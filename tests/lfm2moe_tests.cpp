@@ -22,7 +22,16 @@ int main(int argc,char**argv){
         auto const& logits=model->forward(ids.front(),true);
         if(model->position()!=1||logits.size()!=model->info().vocab)throw std::runtime_error("LFM2-MoE logits shape/state mismatch");
         for(float x:logits)if(!std::isfinite(x))throw std::runtime_error("LFM2-MoE produced non-finite logits");
-        std::cout<<"LFM2-MoE pipeline smoke test passed: tokenizer, factory, hybrid state, reset\n";
+        const auto baseline=logits;
+        PipelineOptions int8; int8.int8_matvec=true; int8.int8_rows_per_tile=2;
+        model->configure(int8); model->reset();
+        const auto& quantized=model->forward(ids.front(),true);
+        if(quantized.size()!=baseline.size())throw std::runtime_error("LFM2-MoE INT8 logits shape mismatch");
+        double error=0,reference=0;
+        for(size_t i=0;i<baseline.size();++i){if(!std::isfinite(quantized[i]))throw std::runtime_error("LFM2-MoE INT8 produced non-finite logits");const double d=double(quantized[i])-baseline[i];error+=d*d;reference+=double(baseline[i])*baseline[i];}
+        const double relative_rms=std::sqrt(error/std::max(reference,1e-20));
+        if(!std::isfinite(relative_rms)||relative_rms>0.05)throw std::runtime_error("LFM2-MoE INT8 logits diverge from FP32 reference: "+std::to_string(relative_rms));
+        std::cout<<"LFM2-MoE pipeline smoke test passed: tokenizer, hybrid state, FP32/INT8 logits (relative RMS="<<relative_rms<<")\n";
         return 0;
     }catch(const std::exception&e){std::cerr<<"FAILED: "<<e.what()<<'\n';return 1;}
 }
