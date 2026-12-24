@@ -103,6 +103,10 @@ void MiniCPM5Pipeline::moe(const Layer& l,std::span<const float> in,int layer) {
         std::copy(shared_out_.begin(),shared_out_.end(),ffn_out_.begin());
     });
     stage("moe_selected", [&] {
+        auto selected_stage = [&](const char* name, auto&& fn) {
+            if (profile_) profile_->measure_wall(name,int64_t(position_),layer,fn,true);
+            else fn();
+        };
         // Batch all selected experts' gate/up projections into one pool dispatch.
         const bool use_int8 = int8_matvec_;
         if (use_int8 && (in.empty() || in.size()%32 || expert_ff_%32))
@@ -118,63 +122,73 @@ void MiniCPM5Pipeline::moe(const Layer& l,std::span<const float> in,int layer) {
             view.bytes=expert_bytes;
             return view;
         };
-        if (use_int8) {
-            quantize_int8(in,
-                std::span<int8_t>(int8_quant_.data(),in.size()),
-                std::span<float>(int8_scales_.data(),in.size()/32),
-                std::span<int32_t>(int8_sum16_.data(),in.size()/16));
-        }
-        std::vector<Tensor> gate_views,up_views;
-        std::vector<MatVecOutput> gate_up_tasks;
-        gate_views.reserve(top_k_); up_views.reserve(top_k_); gate_up_tasks.reserve(top_k_*2);
-        for(size_t ei=0;ei<top_k_;++ei) {
-            const size_t expert=size_t(ids[ei]), base=ei*expert_ff_;
-            gate_views.push_back(expert_view(*l.exp_gate,expert,expert_ff_));
-            up_views.push_back(expert_view(*l.exp_up,expert,expert_ff_));
-            gate_up_tasks.push_back({&gate_views.back(),std::span<float>(selected_gate_).subspan(base,expert_ff_)});
-            gate_up_tasks.push_back({&up_views.back(),std::span<float>(selected_up_).subspan(base,expert_ff_)});
-        }
-        if (use_int8) {
-            matvec_int8_quantized_fused(gate_up_tasks,
-                std::span<const int8_t>(int8_quant_.data(),in.size()),
-                std::span<const float>(int8_scales_.data(),in.size()/32),
-                std::span<const int32_t>(int8_sum16_.data(),in.size()/16),pool_);
-        } else {
-            matvec_fused(gate_up_tasks,in,pool_);
-        }
-
-        std::vector<Tensor> down_views;
-        down_views.reserve(top_k_);
-        for(size_t ei=0;ei<top_k_;++ei) {
-            const size_t expert=size_t(ids[ei]), base=ei*expert_ff_;
-            auto gate=std::span<float>(selected_gate_).subspan(base,expert_ff_);
-            auto up=std::span<const float>(selected_up_).subspan(base,expert_ff_);
-            for(size_t j=0;j<expert_ff_;++j) gate[j]=gate[j]/(1+std::exp(-gate[j]))*up[j];
+        selected_stage("moe_selected_input_quant", [&] {
             if (use_int8) {
-                quantize_int8(gate,
-                    std::span<int8_t>(selected_int8_quant_).subspan(base,expert_ff_),
-                    std::span<float>(selected_int8_scales_).subspan(ei*(expert_ff_/32),expert_ff_/32),
-                    std::span<int32_t>(selected_int8_sum16_).subspan(ei*(expert_ff_/16),expert_ff_/16));
-            }
-            down_views.push_back(expert_view(*l.exp_down,expert,hidden_));
-        }
-        pool_.parallel_for(top_k_*hidden_,[&](size_t begin,size_t end) {
-            for(size_t task=begin;task<end;++task) {
-                const size_t ei=task/hidden_, row=task%hidden_;
-                if (use_int8) {
-                    selected_out_[task]=dot_row_int8(down_views[ei],row,
-                        selected_int8_quant_.data()+ei*expert_ff_,
-                        selected_int8_scales_.data()+ei*(expert_ff_/32),
-                        selected_int8_sum16_.data()+ei*(expert_ff_/16));
-                } else {
-                    selected_out_[task]=dot_row(down_views[ei],row,
-                        selected_gate_.data()+ei*expert_ff_);
-                }
+                quantize_int8(in,
+                    std::span<int8_t>(int8_quant_.data(),in.size()),
+                    std::span<float>(int8_scales_.data(),in.size()/32),
+                    std::span<int32_t>(int8_sum16_.data(),in.size()/16));
             }
         });
-        for(size_t ei=0;ei<top_k_;++ei)
-            for(size_t j=0;j<hidden_;++j)
-                ffn_out_[j]+=w[ei]*selected_out_[ei*hidden_+j];
+        std::vector<Tensor> gate_views,up_views;
+        std::vector<MatVecOutput> gate_up_tasks;
+        selected_stage("moe_selected_gate_up", [&] {
+            gate_views.reserve(top_k_); up_views.reserve(top_k_); gate_up_tasks.reserve(top_k_*2);
+            for(size_t ei=0;ei<top_k_;++ei) {
+                const size_t expert=size_t(ids[ei]), base=ei*expert_ff_;
+                gate_views.push_back(expert_view(*l.exp_gate,expert,expert_ff_));
+                up_views.push_back(expert_view(*l.exp_up,expert,expert_ff_));
+                gate_up_tasks.push_back({&gate_views.back(),std::span<float>(selected_gate_).subspan(base,expert_ff_)});
+                gate_up_tasks.push_back({&up_views.back(),std::span<float>(selected_up_).subspan(base,expert_ff_)});
+            }
+            if (use_int8) {
+                matvec_int8_quantized_fused(gate_up_tasks,
+                    std::span<const int8_t>(int8_quant_.data(),in.size()),
+                    std::span<const float>(int8_scales_.data(),in.size()/32),
+                    std::span<const int32_t>(int8_sum16_.data(),in.size()/16),pool_);
+            } else {
+                matvec_fused(gate_up_tasks,in,pool_);
+            }
+        });
+
+        std::vector<Tensor> down_views;
+        selected_stage("moe_selected_swiglu_quant", [&] {
+            down_views.reserve(top_k_);
+            for(size_t ei=0;ei<top_k_;++ei) {
+                const size_t expert=size_t(ids[ei]), base=ei*expert_ff_;
+                auto gate=std::span<float>(selected_gate_).subspan(base,expert_ff_);
+                auto up=std::span<const float>(selected_up_).subspan(base,expert_ff_);
+                for(size_t j=0;j<expert_ff_;++j) gate[j]=gate[j]/(1+std::exp(-gate[j]))*up[j];
+                if (use_int8) {
+                    quantize_int8(gate,
+                        std::span<int8_t>(selected_int8_quant_).subspan(base,expert_ff_),
+                        std::span<float>(selected_int8_scales_).subspan(ei*(expert_ff_/32),expert_ff_/32),
+                        std::span<int32_t>(selected_int8_sum16_).subspan(ei*(expert_ff_/16),expert_ff_/16));
+                }
+                down_views.push_back(expert_view(*l.exp_down,expert,hidden_));
+            }
+        });
+        selected_stage("moe_selected_down", [&] {
+            pool_.parallel_for(top_k_*hidden_,[&](size_t begin,size_t end) {
+                for(size_t task=begin;task<end;++task) {
+                    const size_t ei=task/hidden_, row=task%hidden_;
+                    if (use_int8) {
+                        selected_out_[task]=dot_row_int8(down_views[ei],row,
+                            selected_int8_quant_.data()+ei*expert_ff_,
+                            selected_int8_scales_.data()+ei*(expert_ff_/32),
+                            selected_int8_sum16_.data()+ei*(expert_ff_/16));
+                    } else {
+                        selected_out_[task]=dot_row(down_views[ei],row,
+                            selected_gate_.data()+ei*expert_ff_);
+                    }
+                }
+            });
+        });
+        selected_stage("moe_selected_combine", [&] {
+            for(size_t ei=0;ei<top_k_;++ei)
+                for(size_t j=0;j<hidden_;++j)
+                    ffn_out_[j]+=w[ei]*selected_out_[ei*hidden_+j];
+        });
     });
 }
 const std::vector<float>& MiniCPM5Pipeline::forward(int token,bool compute_logits){

@@ -23,6 +23,9 @@ public:
     void phase(const std::string& name) { phase_=name; }
     // Reference avoids large by-value aggregate copies in the Windows x64 calling path.
     void measure(const std::string& name,int64_t position,int layer,const Traffic& traffic,const std::function<void()>& op,bool stage=false);
+    // Wall-time-only measurement for nested hot-path phases; avoids expensive
+    // process/OS snapshots that would perturb very short sub-stages.
+    void measure_wall(const std::string& name,int64_t position,int layer,const std::function<void()>& op,bool stage=false);
     void memory(const std::string& name,uint64_t bytes,const std::string& meaning);
     void note(const std::string& text) { notes_.push_back(text); }
     void save();

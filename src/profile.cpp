@@ -56,6 +56,12 @@ void Profile::measure(const std::string& name,int64_t position,int layer,const T
     auto after=process_snapshot();
     rows_.push_back({phase_,name,position,layer,stage,traffic,before,after,ms});
 }
+void Profile::measure_wall(const std::string& name,int64_t position,int layer,const std::function<void()>& op,bool stage) {
+    auto start=std::chrono::steady_clock::now();
+    op();
+    double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+    rows_.push_back({phase_,name,position,layer,stage,{}, {}, {}, ms});
+}
 void Profile::memory(const std::string& name,uint64_t bytes,const std::string& meaning){memory_.push_back({name,bytes,meaning});}
 void Profile::save() {
     std::ofstream steps(suffix(prefix_,".steps.csv")),summary(suffix(prefix_,".summary.csv")),report(suffix(prefix_,".md"));

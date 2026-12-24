@@ -5,7 +5,7 @@
 ## 当前支持
 
 - GGUF v2/v3 检查：显示架构、张量名称/形状/量化类型和参数量。检查和推理是分开的；`--inspect` 可用于非 Nanbeige 架构，但文件中的张量量化类型仍须属于当前解析器支持的范围（F32、F16、BF16、Q8_0、Q4_K、Q5_K、Q6_K、IQ3_XXS、IQ3_S、IQ4_XS）。`--inspect` 成功不代表可运行推理。
-- 推理支持：Nanbeige、Qwen3.5 text-only 和 MiniCPM5-MoE 架构。MiniCPM5 管线实现标准 GQA/RoPE、q-gate attention、首层 dense SwiGLU、后续 grouped top-k MoE（16/160 experts）和 shared expert；支持 GGUF F32、F16、BF16、Q8_0、Q4_K、Q5_K、Q6_K、IQ3_XXS、IQ3_S、IQ4_XS 张量。Qwen3.5 和 MiniCPM5 支持实验性 INT8 matvec；暂不支持图像输入。
+- 推理支持：Nanbeige、Qwen3.5 text-only、MiniCPM5-MoE 和 LFM2-MoE text-only 架构。LFM2-MoE 支持 shortconv/GQA 混合层、前置 dense SwiGLU 和后续 sigmoid top-k MoE（text-only）。MiniCPM5 管线实现标准 GQA/RoPE、q-gate attention、首层 dense SwiGLU、后续 grouped top-k MoE（16/160 experts）和 shared expert；支持 GGUF F32、F16、BF16、Q8_0、Q4_K、Q5_K、Q6_K、IQ3_XXS、IQ3_S、IQ4_XS 张量。Qwen3.5 和 MiniCPM5 支持实验性 INT8 matvec；暂不支持图像输入。
 - Nanbeige 架构：22 个物理层、`num_loops=2`、GQA、RMSNorm、RoPE、SwiGLU、因果 Attention、每个逻辑层独立 KV Cache。
 - GGUF 里的 llama SentencePiece tokenizer：UTF-8、metaspace、byte fallback、控制 token。
 - 贪心和温度采样、聊天模板的单轮 user prompt、CSV 激活 trace。
@@ -17,7 +17,7 @@ Qwen3.5 管线已按官方 Qwen3.5/DeltaNet 参考路径修正关键计算：rec
 
 ### 执行管线边界
 
-模型执行通过 `InferencePipeline` 接口调用；`create_pipeline()` 按 GGUF 的 `general.architecture` 分派。目前 `NanbeigePipeline` 和 `Qwen35Pipeline` 分别承载两种前向路径。Qwen3.5 目前是 text-only 执行器，图像输入仍未接入。GGUF 解析、量化矩阵算子、profile 等可共享设施留在管线之外；模型专属的层拓扑和 cache/state 应留在各自管线里。旧的 `Model` 名称暂时保留为 Nanbeige 的兼容别名。
+模型执行通过 `InferencePipeline` 接口调用；`create_pipeline()` 按 GGUF 的 `general.architecture` 分派。目前各架构由独立管线承载前向路径，包括 `NanbeigePipeline`、`Qwen35Pipeline`、`MiniCPM5Pipeline` 和 `Lfm2MoePipeline`。Qwen3.5 目前是 text-only 执行器，图像输入仍未接入。GGUF 解析、量化矩阵算子、profile 等可共享设施留在管线之外；模型专属的层拓扑和 cache/state 应留在各自管线里。旧的 `Model` 名称暂时保留为 Nanbeige 的兼容别名。
 
 ## 构建
 
@@ -37,6 +37,12 @@ ctest --test-dir build --output-on-failure
 .\build\ainfer.exe --inspect
 .\build\ainfer.exe --prompt "只回答结果：1加1等于几？" --max-tokens 32 --ctx 128 --threads 8
 .\build\ainfer.exe --prompt-file .\prompt.txt --ctx 512 --max-tokens 64 --threads 8 --trace .\build\trace.csv
+```
+
+LFM2.5-8B-A1B GGUF 模型可以直接运行：
+
+```powershell
+.\build\ainfer.exe --model .\LFM2.5-8B-A1B-Uncensored-Gaston-Q4_K_M.gguf --prompt "只回答结果：1加1等于几？" --ctx 256 --max-tokens 32 --threads 8
 ```
 
 MiniCPM5 模型可以直接运行：
