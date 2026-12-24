@@ -92,7 +92,8 @@ void test_quant() {
         close(dot_row(tensor,0,input.data()), float(ref_float), 2e-2f);
         std::array<int8_t,256> qinput{};
         std::array<float,8> qscale{};
-        for (size_t i = 0; i < qinput.size(); ++i) qinput[i] = int8_t(int(i * 29u % 255u) - 127);
+        for (size_t i = 0; i < qinput.size(); ++i)
+            qinput[i] = i==37 ? int8_t(-128) : int8_t(int(i * 29u % 255u) - 127);
         for (size_t i = 0; i < qscale.size(); ++i) qscale[i] = 0.002f + float(i) * 0.0005f;
         double ref_int8 = 0.0;
         for (size_t i = 0; i < decoded.size(); ++i)

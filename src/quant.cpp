@@ -54,37 +54,80 @@ inline int iq3_signed(uint8_t value, uint8_t sign_mask) {
     return (sign_mask & value) ? -1 : 1;
 }
 
+inline void decode_iq3s_group(const uint8_t* p, int group, int8_t* q) {
+    const uint8_t* qs = p + 2;
+    const uint8_t* qh = qs + 64;
+    const uint8_t* signs = qh + 8;
+    const uint8_t qh_byte = qh[group];
+    const uint8_t* group_qs = qs + group * 8;
+    const uint8_t* group_signs = signs + group * 4;
+    for (int l = 0; l < 4; ++l) {
+        const auto* grid1 = reinterpret_cast<const uint8_t*>(&kIq3sGrid[
+            group_qs[2*l] | ((qh_byte << (8 - 2*l)) & 256)]);
+        const auto* grid2 = reinterpret_cast<const uint8_t*>(&kIq3sGrid[
+            group_qs[2*l+1] | ((qh_byte << (7 - 2*l)) & 256)]);
+        const uint8_t sign=group_signs[l];
+        for(int j=0;j<4;++j) {
+            q[l*8+j]=int8_t(int(grid1[j])*iq3_signed(kIq3SignBits[j],sign));
+            q[l*8+j+4]=int8_t(int(grid2[j])*iq3_signed(kIq3SignBits[j+4],sign));
+        }
+    }
+}
+
+#if defined(__AVX2__)
+inline float dot_iq3s_group_avx2(const int8_t* q,const float* x) {
+    __m256 acc=_mm256_setzero_ps();
+    for(int i=0;i<4;++i) {
+        const __m128i q8=_mm_loadl_epi64(reinterpret_cast<const __m128i*>(q+i*8));
+        const __m256i q32=_mm256_cvtepi8_epi32(q8);
+        const __m256 qf=_mm256_cvtepi32_ps(q32);
+        const __m256 xv=_mm256_loadu_ps(x+i*8);
+        acc=_mm256_add_ps(acc,_mm256_mul_ps(qf,xv));
+    }
+    const __m256 pairs=_mm256_hadd_ps(acc,acc);
+    const __m256 quads=_mm256_hadd_ps(pairs,pairs);
+    return _mm_cvtss_f32(_mm256_castps256_ps128(quads))+
+        _mm_cvtss_f32(_mm256_extractf128_ps(quads,1));
+}
+#endif
+
+#if defined(__AVX2__)
+inline int32_t dot_iq3s_group_int8_avx2(const int8_t* q,const int8_t* x) {
+    __m256i acc=_mm256_setzero_si256();
+    for(int half=0;half<2;++half) {
+        const __m128i q8=_mm_loadu_si128(reinterpret_cast<const __m128i*>(q+half*16));
+        const __m128i x8=_mm_loadu_si128(reinterpret_cast<const __m128i*>(x+half*16));
+        const __m256i q16=_mm256_cvtepi8_epi16(q8);
+        const __m256i x16=_mm256_cvtepi8_epi16(x8);
+        const __m256i prod=_mm256_mullo_epi16(q16,x16);
+        acc=_mm256_add_epi32(acc,_mm256_madd_epi16(prod,_mm256_set1_epi16(1)));
+    }
+    const __m256i pairs=_mm256_hadd_epi32(acc,acc);
+    const __m256i quads=_mm256_hadd_epi32(pairs,pairs);
+    return _mm_cvtsi128_si32(_mm256_castsi256_si128(quads))+
+        _mm_cvtsi128_si32(_mm256_extracti128_si256(quads,1));
+}
+#endif
+
 // IQ3 blocks are laid out as eight 32-value groups.  Keep the lookup-table
 // values in the integer domain and fuse decode with the dot product; materializing
 // 256 floats per row is especially expensive for the low-bit MoE expert weights.
 float dot_iq3s_block(const uint8_t* p, const float* x) {
-    const float d = fp16_to_float(u16(p));
-    const uint8_t* qs = p + 2;
-    const uint8_t* qh = qs + 64;
-    const uint8_t* signs = qh + 8;
-    const uint8_t* scales = signs + 32;
-    float total = 0.0f;
-    for (int group = 0; group < 8; ++group) {
-        const int scale_index = group / 2;
-        const float coeff = d * float((group & 1) ? (1 + 2 * (scales[scale_index] >> 4))
-                                                  : (1 + 2 * (scales[scale_index] & 0x0f)));
-        const uint8_t qh_byte = qh[group];
-        const uint8_t* group_qs = qs + group * 8;
-        const uint8_t* group_signs = signs + group * 4;
-        float sum = 0.0f;
-        for (int l = 0; l < 4; ++l) {
-            const auto* grid1 = reinterpret_cast<const uint8_t*>(&kIq3sGrid[
-                group_qs[2 * l + 0] | ((qh_byte << (8 - 2 * l)) & 256)]);
-            const auto* grid2 = reinterpret_cast<const uint8_t*>(&kIq3sGrid[
-                group_qs[2 * l + 1] | ((qh_byte << (7 - 2 * l)) & 256)]);
-            const uint8_t sign = group_signs[l];
-            const size_t base = size_t(group) * 32 + size_t(l) * 8;
-            for (int j = 0; j < 4; ++j) {
-                sum += float(grid1[j] * iq3_signed(kIq3SignBits[j], sign)) * x[base + j];
-                sum += float(grid2[j] * iq3_signed(kIq3SignBits[j + 4], sign)) * x[base + j + 4];
-            }
-        }
-        total += coeff * sum;
+    const float d=fp16_to_float(u16(p));
+    const uint8_t* scales=p+106;
+    float total=0.0f;
+    for(int group=0;group<8;++group) {
+        const float scale=float((group&1)?(1+2*(scales[group/2]>>4))
+                                           :(1+2*(scales[group/2]&0x0f)));
+#if defined(__AVX2__)
+        int8_t q[32]; decode_iq3s_group(p,group,q);
+        total += d*scale*dot_iq3s_group_avx2(q,x+size_t(group)*32);
+#else
+        int8_t q[32]; decode_iq3s_group(p,group,q);
+        float sum=0.0f;
+        for(int j=0;j<32;++j) sum+=float(q[j])*x[size_t(group)*32+size_t(j)];
+        total += d*scale*sum;
+#endif
     }
     return total;
 }
@@ -115,34 +158,31 @@ float dot_iq3xxs_block(const uint8_t* p, const float* x) {
     return total;
 }
 
+int32_t dot_u8_i8_32(const uint8_t* a,const int8_t* b);
+int32_t sum_i8_32(const int8_t* x);
+
 float dot_iq3s_block_int8(const uint8_t* p, const int8_t* x, const float* xs) {
-    const float d = fp16_to_float(u16(p));
-    const uint8_t* qs = p + 2;
-    const uint8_t* qh = qs + 64;
-    const uint8_t* signs = qh + 8;
-    const uint8_t* scales = signs + 32;
-    float total = 0.0f;
-    for (int group = 0; group < 8; ++group) {
-        const int scale_index = group / 2;
-        const float coeff = d * float((group & 1) ? (1 + 2 * (scales[scale_index] >> 4))
-                                                  : (1 + 2 * (scales[scale_index] & 0x0f))) * xs[group];
-        const uint8_t qh_byte = qh[group];
-        const uint8_t* group_qs = qs + group * 8;
-        const uint8_t* group_signs = signs + group * 4;
-        int32_t sum = 0;
-        for (int l = 0; l < 4; ++l) {
-            const auto* grid1 = reinterpret_cast<const uint8_t*>(&kIq3sGrid[
-                group_qs[2 * l + 0] | ((qh_byte << (8 - 2 * l)) & 256)]);
-            const auto* grid2 = reinterpret_cast<const uint8_t*>(&kIq3sGrid[
-                group_qs[2 * l + 1] | ((qh_byte << (7 - 2 * l)) & 256)]);
-            const uint8_t sign = group_signs[l];
-            const size_t base = size_t(group) * 32 + size_t(l) * 8;
-            for (int j = 0; j < 4; ++j) {
-                sum += grid1[j] * iq3_signed(kIq3SignBits[j], sign) * int32_t(x[base + j]);
-                sum += grid2[j] * iq3_signed(kIq3SignBits[j + 4], sign) * int32_t(x[base + j + 4]);
-            }
-        }
-        total += coeff * float(sum);
+    const float d=fp16_to_float(u16(p));
+    const uint8_t* scales=p+106;
+    float total=0.0f;
+    for(int group=0;group<8;++group) {
+        int8_t q[32]; decode_iq3s_group(p,group,q);
+#if defined(__AVXVNNI__)
+        // VNNI is unsigned*signed. Bias the small signed IQ3 codes into u8
+        // and remove the exact 128*x correction; this also handles x=-128.
+        uint8_t qu[32];
+        for(int j=0;j<32;++j) qu[j]=uint8_t(int(q[j])+128);
+        const int32_t sumq=dot_u8_i8_32(qu,x+size_t(group)*32)-
+            128*sum_i8_32(x+size_t(group)*32);
+#elif defined(__AVX2__)
+        const int32_t sumq=dot_iq3s_group_int8_avx2(q,x+size_t(group)*32);
+#else
+        int32_t sumq=0;
+        for(int j=0;j<32;++j) sumq+=int32_t(q[j])*int32_t(x[size_t(group)*32+size_t(j)]);
+#endif
+        const float scale=float((group&1)?(1+2*(scales[group/2]>>4))
+                                           :(1+2*(scales[group/2]&0x0f)));
+        total += d*scale*xs[group]*float(sumq);
     }
     return total;
 }
