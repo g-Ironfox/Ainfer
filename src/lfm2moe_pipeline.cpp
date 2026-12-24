@@ -29,12 +29,9 @@ void rms_head(std::span<float> x,std::span<const float> weight,float eps) {
     for(size_t i=0;i<x.size();++i)x[i]*=scale*weight[i];
 }
 float sigmoid(float x){return 1.0f/(1.0f+std::exp(-x));}
+// INT8 on routed experts diverges materially from FP32; keep the tied vocab projection quantized only.
 bool lfm_int8_weight(const Tensor& t) {
-    // Quantizing the attention/shortconv projections can perturb later top-k
-    // expert choices. Keep those projections FP32; the large routed expert
-    // matrices and tied vocabulary projection retain most of the speed benefit.
-    return t.type==12||t.type==14 ?
-        (t.name.find("_exps.weight")!=std::string::npos || t.name=="token_embd.weight") : false;
+    return (t.type==12||t.type==14) && t.name=="token_embd.weight";
 }
 }
 Lfm2MoePipeline::Lfm2MoePipeline(const Gguf& f,size_t context,size_t threads,const std::filesystem::path& trace_path)
@@ -122,17 +119,18 @@ void Lfm2MoePipeline::matvec_fused(std::span<const MatVecOutput> tasks,std::span
 void Lfm2MoePipeline::conv_forward(Layer& l,std::span<const float> in) {
     matvec(*l.conv_in,in,proj3_); const size_t h=hidden_,history=conv_kernel_-1;
     for(size_t c=0;c<h;++c) {
-        const float b=proj3_[c], gate=proj3_[h+c], current=b*gate; // B * x
+        const float b=proj3_[c], gate=proj3_[h+c], x=proj3_[2*h+c], current=b*x; // B * x
+        conv_mid_[c]=current;
         float y=0;
         for(size_t tap=0;tap<conv_kernel_;++tap) {
             const float sample=tap<history?l.conv_state[tap*h+c]:current;
             y+=sample*l.conv_weights[c*conv_kernel_+tap];
         }
-        conv_out_[c]=proj3_[2*h+c]*y;
+        conv_out_[c]=gate*y;
     }
     // Keep the newest K-1 B*x inputs in chronological order.
     if(history>1)std::move(l.conv_state.begin()+h,l.conv_state.end(),l.conv_state.begin());
-    std::copy(proj3_.begin(),proj3_.begin()+h,l.conv_state.begin()+(history-1)*h);
+    std::copy(conv_mid_.begin(),conv_mid_.end(),l.conv_state.begin()+(history-1)*h);
     matvec(*l.conv_out,conv_out_,projection_);
 }
 void Lfm2MoePipeline::moe(const Layer& l,std::span<const float> in) {
@@ -186,3 +184,6 @@ const std::vector<float>& Lfm2MoePipeline::forward(int token,bool compute_logits
 }
 const std::vector<float>& Lfm2MoePipeline::forward_batch(std::span<const int>){throw std::logic_error("LFM2-MoE does not support batched prefill");}
 }
+
+
+\n

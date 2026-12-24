@@ -194,7 +194,7 @@ std::string Tokenizer::decode(const std::vector<int>& ids,bool remove_prefix,boo
 }
 bool Tokenizer::is_end(int token) const{return token==eos_||(endoftext_>=0&&token==endoftext_);}
 std::string Tokenizer::chat_prompt(const std::string& user,bool thinking) const {
-    if(gpt2_){for(auto s:{"<|im_start|>","<|im_end|>"})if(id(s)<0)throw std::runtime_error("GPT2 tokenizer missing chat control token");return "<|im_start|>user\n"+user+"<|im_end|>\n<|im_start|>assistant\n"+(thinking?"<think>\n":"<think>\n\n</think>\n\n");}
+    if(gpt2_){for(auto s:{"<|im_start|>","<|im_end|>"})if(id(s)<0)throw std::runtime_error("GPT2 tokenizer missing chat control token");(void)thinking;return "<|im_start|>user\n"+user+"<|im_end|>\n<|im_start|>assistant\n";}
     for(auto s:{"<|im_start|>","<|im_end|>","<think>","</think>"})if(id(s)<0)throw std::runtime_error("model does not contain Nanbeige chat tokens");
     return "<|im_start|>system\n你是南北阁，一个由BOSS直聘南北阁研发团队训练的专业领域大模型。<|im_end|>\n<|im_start|>user\n"+user+"<|im_end|>\n<|im_start|>assistant\n<think>\n"+(thinking?"":"\n</think>\n\n");
 }

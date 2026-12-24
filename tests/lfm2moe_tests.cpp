@@ -10,6 +10,9 @@ int main(int argc,char**argv){
         Gguf file(argv[1]);
         if(detect_pipeline_family(file)!=PipelineFamily::lfm2moe)throw std::runtime_error("wrong pipeline family");
         Tokenizer tokenizer(file);
+        const std::string expected_prompt = "<|im_start|>user\n2+2=<|im_end|>\n<|im_start|>assistant\n";
+        if(tokenizer.chat_prompt("2+2=") != expected_prompt)
+            throw std::runtime_error("LFM2.5 default chat template mismatch");
         auto ids=tokenizer.encode("2+2=",false,false);
         if(ids.empty()||tokenizer.decode(ids,false,true)!="2+2=")throw std::runtime_error("LFM2 GPT-2 tokenizer round trip failed");
         auto model=create_pipeline(file,32,2);
